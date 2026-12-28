@@ -120,7 +120,7 @@ def rank(r, state, policy):
     return r["emotion"], r["evidence"], trend, r["auction"]
 
 
-def select(signals, options, policy, cooldown=90, *, history=None, approve=None):
+def select(signals, options, policy, cooldown=90, *, history=None, approve=None, slot_cap=None):
     """Reserve in time order. Pass a shared history for consecutive walk-forward slices."""
     # One reservation history across both states, sessions and calendar months.
     last = {} if history is None else history
@@ -136,6 +136,11 @@ def select(signals, options, policy, cooldown=90, *, history=None, approve=None)
                 if score is not None:
                     ranked.append((score, r))
         ranked.sort(key=lambda item: (item[0], -int(item[1]["code"])), reverse=True)
+        capacity = base.SESSIONS[session]
+        if slot_cap is not None:
+            if type(slot_cap) is not int or slot_cap < 1:
+                raise ValueError("slot cap must be a positive integer")
+            capacity = min(capacity, slot_cap)
         count, withheld, used = 0, 0, Counter()
         for _, r in ranked:
             code = r["code"]
@@ -152,7 +157,7 @@ def select(signals, options, policy, cooldown=90, *, history=None, approve=None)
                 last[code] = r["day"]
                 picks.append(dict(r, state=state))
                 count += 1
-            if count + withheld == base.SESSIONS[session]:
+            if count + withheld == capacity:
                 break
         if not reason:
             reason = "selected" if count else ("cooldown" if ranked else "no_match")
@@ -166,14 +171,15 @@ def select(signals, options, policy, cooldown=90, *, history=None, approve=None)
 
 
 def account(rows, calendar, weight=.05):
-    """Fixed stake per fill. Mark at each close, deduct all costs on exit."""
+    """Stake as a fraction of initial capital or a per-signal function. Costs on exit."""
     pnl = defaultdict(float)
     for r in rows:
         if r["net"] is None:
             continue
         day_leg = 100 * (r["close"] / r["price"] - 1)
-        pnl[r["date"]] += weight * day_leg
-        pnl[r["exitdate"]] += weight * (r["net"] - day_leg)
+        stake = weight(r) if callable(weight) else weight
+        pnl[r["date"]] += stake * day_leg
+        pnl[r["exitdate"]] += stake * (r["net"] - day_leg)
     nav = peak = 100.
     for day in calendar:
         nav += pnl[day]
