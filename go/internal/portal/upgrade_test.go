@@ -143,6 +143,16 @@ func TestPortalUpgradeStatusPersistsAndLoads(t *testing.T) {
 	if loaded.Status != "success" || loaded.Message != result.Message || loaded.Log != "restart ok" || !loaded.FinishedAt.Equal(finishedAt) {
 		t.Fatalf("unexpected loaded upgrade status: %+v", loaded)
 	}
+	raw, err := os.ReadFile(statusPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statusPath, append([]byte("\uFEFF"), raw...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if fromPowerShell, ok := loadPortalUpgradeStatus(); !ok || fromPowerShell != loaded {
+		t.Fatalf("failed to read PowerShell UTF-8 upgrade status: %+v", fromPowerShell)
+	}
 }
 
 func TestRunBatClearsStalePortalUpgradeStatusAfterSuccessfulStart(t *testing.T) {
@@ -216,6 +226,9 @@ func TestSchedulePortalUpgradeServiceRestartCanBeDisabledForTests(t *testing.T) 
 func TestPortalUpgradeRestartScriptRunsRunBatAndWritesEffectiveVersion(t *testing.T) {
 	script := portalUpgradeRestartScript(`C:\yuqing\go`, `C:\yuqing`, `C:\yuqing\go\run.bat`, `C:\yuqing\go\runtime-logs\portal-upgrade-status.json`, `C:\yuqing\go\runtime-logs\portal-upgrade-restart.log`, time.Date(2026, 7, 6, 17, 50, 0, 0, time.UTC))
 
+	if !strings.HasPrefix(script, "\uFEFF$ErrorActionPreference") {
+		t.Fatal("Windows PowerShell requires a UTF-8 BOM to parse the Chinese restart messages")
+	}
 	for _, want := range []string{
 		`$RestartTimeoutSeconds = 600`,
 		`function Invoke-RunBatRestart`,

@@ -509,7 +509,8 @@ func loadPortalUpgradeStatus() (portalUpgradeResult, bool) {
 		return portalUpgradeResult{}, false
 	}
 	var result portalUpgradeResult
-	if err := json.Unmarshal(data, &result); err != nil {
+	// Windows PowerShell 5.1 writes a UTF-8 BOM with Set-Content -Encoding UTF8.
+	if err := json.Unmarshal(bytes.TrimPrefix(data, []byte("\uFEFF")), &result); err != nil {
 		return portalUpgradeResult{}, false
 	}
 	if result.StartedAt.IsZero() {
@@ -591,7 +592,8 @@ func schedulePortalUpgradeServiceRestart(goDir string, repoRoot string, startedA
 }
 
 func portalUpgradeRestartScript(goDir string, repoRoot string, runBat string, statusPath string, restartLogPath string, startedAt time.Time) string {
-	return `$ErrorActionPreference = 'Continue'
+	// Without the BOM, Windows PowerShell 5.1 parses Chinese strings using the local ANSI code page.
+	return "\uFEFF" + `$ErrorActionPreference = 'Continue'
 $GoDir = ` + psSingleQuoted(goDir) + `
 $RepoRoot = ` + psSingleQuoted(repoRoot) + `
 $RunBat = ` + psSingleQuoted(runBat) + `
