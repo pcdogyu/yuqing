@@ -132,6 +132,8 @@ type Server struct {
 	captchas        map[string]string
 	mobileQRs       map[string]mobileQRCodeState
 	aStockCacheMu   sync.Mutex
+	aStockRobustMu  sync.Mutex
+	robustQuotes    aStockRobustQuoteCache
 	aStockAuctions  map[string]aStockServerAuctionCacheEntry
 	aStockArticles  map[string]aStockServerArticlesCacheEntry
 	aStockFragments map[string]aStockServerFragmentCacheEntry

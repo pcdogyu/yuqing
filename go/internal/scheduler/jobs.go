@@ -395,7 +395,7 @@ func (w *Worker) jobDefinitions() []jobDefinition {
 		withJobMeta(jobDefinition{
 			Name:        "a-stock-morning-recommendation-warmup",
 			Group:       "a-stock",
-			Description: "A股上午推荐预热：09:20 基于已入库财经新闻提前生成上午盘前推荐快照",
+			Description: "A股上午 09:20 预热盘前候选，不提前发布",
 			Interval:    24 * time.Hour,
 			Enabled:     true,
 			Run:         w.runAStockMorningRecommendationWarmup,
@@ -403,7 +403,7 @@ func (w *Worker) jobDefinitions() []jobDefinition {
 		withJobMeta(jobDefinition{
 			Name:        "a-stock-morning-recommendation-preview",
 			Group:       "a-stock",
-			Description: "A股上午盘前推荐：09:27 轻量补齐上午盘前推荐快照并触发弹窗",
+			Description: "A股上午 09:27 使用昨日行情与 09:25 竞价盘前确认推荐",
 			Interval:    24 * time.Hour,
 			Enabled:     true,
 			Run:         w.runAStockMorningRecommendationPreview,
@@ -419,7 +419,7 @@ func (w *Worker) jobDefinitions() []jobDefinition {
 		withJobMeta(jobDefinition{
 			Name:        "a-stock-afternoon-recommendation-preview",
 			Group:       "a-stock",
-			Description: "A股下午盘前推荐：12:57 生成下午盘前推荐快照并触发弹窗",
+			Description: "A股下午 12:57 锁定盘前候选池，不提前发布",
 			Interval:    24 * time.Hour,
 			Enabled:     true,
 			Run: func(ctx context.Context) error {
@@ -429,33 +429,35 @@ func (w *Worker) jobDefinitions() []jobDefinition {
 		withJobMeta(jobDefinition{
 			Name:        "a-stock-midday-news-crawl",
 			Group:       "a-stock",
-			Description: "A股午间新闻补抓：12:30 抓取 09:30-13:00 财经新闻，补齐午间来源统计",
+			Description: "A股午间新闻补抓，12:30 与 13:02 更新财经新闻",
 			Interval:    24 * time.Hour,
 			Enabled:     true,
 			Run: func(ctx context.Context) error {
 				return w.runAStockWindowNewsCrawl(ctx, "afternoon", "final")
 			},
-		}, "AStockMiddayNewsCrawl", "0 30 12 * * ?"),
+		}, "AStockMiddayNewsCrawl", "0 30 12 * * ?;0 2 13 * * ?"),
 		withJobMeta(jobDefinition{
 			Name:        "a-stock-afternoon-recommendation",
 			Group:       "a-stock",
-			Description: "A股下午推荐补全：13:02 抓取 09:30-13:00 财经新闻并补全推荐快照",
+			Description: "A股下午 13:15 首根行情确认后发布分层推荐",
 			Interval:    24 * time.Hour,
 			Enabled:     true,
 			Run: func(ctx context.Context) error {
-				return w.runAStockRecommendation(ctx, "afternoon", "final")
+				return w.runAStockRecommendationForDateWithOptions(ctx, time.Now().In(aStockLocation()).Format("2006-01-02"), "afternoon", "final", aStockRecommendationRunOptions{
+					SkipWindowCrawl: true, RetryLock: true, RecordPopupReady: true,
+				})
 			},
-		}, "AStockAfternoonRecommendation", "0 2 13 * * ?"),
+		}, "AStockAfternoonRecommendation", "15 15 13 * * ?"),
 		withJobMeta(jobDefinition{
 			Name:        "a-stock-afternoon-open-refresh",
 			Group:       "a-stock",
-			Description: "A股下午开盘价补全：13:05 自动补当日下午推荐 13:01 开盘价并刷新回测快照",
+			Description: "A股下午 13:35 补充确认后的参考价并刷新回测快照",
 			Interval:    24 * time.Hour,
 			Enabled:     true,
 			Run: func(ctx context.Context) error {
 				return w.runAStockAfternoonOpenRefresh(ctx)
 			},
-		}, "AStockAfternoonOpenRefresh", "0 5 13 * * ?"),
+		}, "AStockAfternoonOpenRefresh", "0 35 13 * * ?"),
 		withJobMeta(jobDefinition{
 			Name:        "a-stock-daily-backtest-refresh",
 			Group:       "a-stock",

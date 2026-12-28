@@ -153,6 +153,7 @@ type AStockRecommendationCandidateAuditRun struct {
 }
 
 type AStockRecommendationCandidateAuditItem struct {
+	MatchedHotspot string   `json:"matched_hotspot,omitempty"`
 	Code           string   `json:"code"`
 	Name           string   `json:"name"`
 	Sources        []string `json:"sources"`

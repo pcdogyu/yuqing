@@ -86,6 +86,7 @@ func (w *Worker) runAStockMorningRecommendationPreview(ctx context.Context) erro
 
 func (w *Worker) runAStockMorningRecommendationPreviewForDate(ctx context.Context, strategyDate string) error {
 	return w.runAStockRecommendationForDateWithOptions(ctx, strategyDate, "morning", "preopen", aStockRecommendationRunOptions{
+		RetryLock:        true,
 		SkipWindowCrawl:  true,
 		RecordPopupReady: true,
 		SkipShadow:       true,
@@ -517,7 +518,23 @@ func aStockSnapshotHasRecommendations(snapshot model.AStockRecommendationSnapsho
 }
 
 func (w *Worker) runAStockAuctionCrawl(ctx context.Context) error {
-	return w.runAStockAuctionCrawlAt(ctx, time.Now().In(aStockLocation()))
+	start := time.Now().In(aStockLocation())
+	err := w.runAStockAuctionCrawlAt(ctx, start)
+	// Retry a failed 09:25 capture at most once, while the pre-open
+	// source is still usable. Never relabel a later session as an auction.
+	if err == nil || aStockAuctionCaptureSlotForTime(start) != "0925" || ctx.Err() != nil {
+		return err
+	}
+	if _, skipped := err.(jobSkippedError); skipped {
+		return err
+	}
+	deadline := time.Date(start.Year(), start.Month(), start.Day(), 9, 27, 0, 0, start.Location())
+	if time.Until(deadline) < 30*time.Second {
+		return err
+	}
+	retry, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	return w.runAStockAuctionCrawlAt(retry, start)
 }
 
 func (w *Worker) runAStockAuctionCrawlAt(ctx context.Context, now time.Time) error {

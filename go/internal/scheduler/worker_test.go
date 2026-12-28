@@ -720,13 +720,13 @@ func TestSchedulerJobsAPIListsAndRunsJob(t *testing.T) {
 	if aStockAfternoonPreviewJob.Cron != "0 57 12 * * ?" || aStockAfternoonPreviewJob.NextRunAt == nil {
 		t.Fatalf("expected A股 afternoon recommendation preview cron metadata, got %+v", aStockAfternoonPreviewJob)
 	}
-	if aStockMiddayNewsCrawlJob.Cron != "0 30 12 * * ?" || aStockMiddayNewsCrawlJob.NextRunAt == nil {
+	if aStockMiddayNewsCrawlJob.Cron != "0 30 12 * * ?;0 2 13 * * ?" || aStockMiddayNewsCrawlJob.NextRunAt == nil {
 		t.Fatalf("expected A股 midday news crawl cron metadata, got %+v", aStockMiddayNewsCrawlJob)
 	}
-	if aStockAfternoonJob.Cron != "0 2 13 * * ?" || aStockAfternoonJob.NextRunAt == nil {
+	if aStockAfternoonJob.Cron != "15 15 13 * * ?" || aStockAfternoonJob.NextRunAt == nil {
 		t.Fatalf("expected A股 afternoon recommendation cron metadata, got %+v", aStockAfternoonJob)
 	}
-	if aStockAfternoonOpenRefreshJob.Cron != "0 5 13 * * ?" || aStockAfternoonOpenRefreshJob.NextRunAt == nil {
+	if aStockAfternoonOpenRefreshJob.Cron != "0 35 13 * * ?" || aStockAfternoonOpenRefreshJob.NextRunAt == nil {
 		t.Fatalf("expected A股 afternoon open refresh cron metadata, got %+v", aStockAfternoonOpenRefreshJob)
 	}
 	if aStockDailyBacktestRefreshJob.Cron != "0 5 15 * * ?" || aStockDailyBacktestRefreshJob.NextRunAt == nil {
