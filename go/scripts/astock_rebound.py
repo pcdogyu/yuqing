@@ -42,10 +42,12 @@ def down_check(row, defense, used):
         return "pass"
     if defense == "broad":
         return "thin_board"
-    if defense != "guarded":
+    if defense not in ("guarded", "relative"):
         raise ValueError(defense)
     if row["bounce"] <= 0:
         return "no_recovery"
+    if defense == "relative" and row["bounce"] <= row["intraday"]:
+        return "lagging_recovery"
     if row["move"] > row["strength"] + 1:
         return "chase"
     if used.intersection(row["boards"].split("|")):
