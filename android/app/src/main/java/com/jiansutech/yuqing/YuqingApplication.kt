@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.room.Room
 import com.jiansutech.yuqing.data.AppDatabase
+import com.jiansutech.yuqing.data.NewsCleanupWorker
 import com.jiansutech.yuqing.data.SessionStore
 import com.jiansutech.yuqing.notifications.AStockRecommendationScheduler
 
@@ -24,6 +25,7 @@ class YuqingApplication : Application() {
             .addMigrations(AppDatabase.MIGRATION_1_2)
             .build()
         Log.i(STARTUP_TAG, "YuqingApplication.database ready")
+        NewsCleanupWorker.schedule(this)
         AStockRecommendationScheduler.scheduleDailyRecommendations(this)
         Log.i(STARTUP_TAG, "YuqingApplication.notifications scheduled")
         Log.i(STARTUP_TAG, "YuqingApplication.onCreate end elapsedMs=${SystemClock.elapsedRealtime() - startedAt}")

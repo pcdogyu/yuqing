@@ -16,6 +16,8 @@ import com.jiansutech.yuqing.data.AStockRecommendationSnapshot
 import com.jiansutech.yuqing.data.ArticleItem
 import com.jiansutech.yuqing.data.ArticleUserActionDao
 import com.jiansutech.yuqing.data.ArticleUserActionEntity
+import com.jiansutech.yuqing.data.articleSortTime
+import com.jiansutech.yuqing.data.retainRecentNews
 import com.jiansutech.yuqing.data.ApiFactory
 import com.jiansutech.yuqing.data.DashboardCacheDao
 import com.jiansutech.yuqing.data.DashboardCacheEntity
@@ -42,11 +44,8 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import java.time.Instant
 import java.time.LocalDate
-import java.time.LocalDateTime
 import java.time.LocalTime
-import java.time.OffsetDateTime
 import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 
 data class PendingAction(
     val action: String,
@@ -166,7 +165,8 @@ class YuqingViewModel(
             Log.i(STARTUP_TAG, "YuqingViewModel.init start")
             val cacheQueryStartedAt = SystemClock.elapsedRealtime()
             Log.i(STARTUP_TAG, "YuqingViewModel.cache query start")
-            val cached = dashboardCacheDao.get()?.payload
+            val cache = dashboardCacheDao.get()
+            val cached = cache?.payload
             val articleActions = loadArticleActionState()
             Log.i(
                 STARTUP_TAG,
@@ -178,6 +178,7 @@ class YuqingViewModel(
                 Log.i(STARTUP_TAG, "YuqingViewModel.cache decode start")
                 runCatching {
                     ApiFactory.json.decodeFromString<AndroidDashboard>(cached)
+                        .retainRecentNews(cache.savedAt, System.currentTimeMillis())
                 }.onSuccess { dashboard ->
                     Log.i(
                         STARTUP_TAG,
@@ -364,10 +365,11 @@ class YuqingViewModel(
                     Log.w(STARTUP_TAG, "YuqingViewModel.refreshAll latest article patch skipped", throwable)
                 }.getOrDefault(dashboard)
                     .let { filterDashboardInactiveArticles(it, articleActions.inactiveArticleIds) }
+                val savedAt = System.currentTimeMillis()
                 dashboardCacheDao.upsert(
                     DashboardCacheEntity(
-                        payload = ApiFactory.json.encodeToString(correctedDashboard),
-                        savedAt = System.currentTimeMillis(),
+                        payload = ApiFactory.json.encodeToString(correctedDashboard.retainRecentNews(savedAt, savedAt)),
+                        savedAt = savedAt,
                     ),
                 )
                 _uiState.update {
@@ -1181,12 +1183,6 @@ internal fun normalizeAStockAuctionTrendDays(days: Int): Int {
         else -> DEFAULT_A_STOCK_AUCTION_TREND_DAYS
     }
 }
-private val articleTimeFormats = listOf(
-    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"),
-    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"),
-    DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss"),
-    DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm"),
-)
 
 private fun currentAStockRecommendationWindow(): AStockRecommendationWindow {
     val zone = ZoneId.of("Asia/Shanghai")
@@ -1465,35 +1461,6 @@ private data class DashboardLatestArticleSortEntry(
     val item: ArticleItem,
     val sortTime: Instant,
 )
-
-private fun articleSortTime(item: ArticleItem, referenceNow: Instant): Instant? {
-    return parseArticleInstant(item.publishTime, referenceNow)
-        ?: parseArticleInstant(item.publishTimeText, referenceNow)
-        ?: parseArticleInstant(item.capturedAt, referenceNow)
-}
-
-private fun parseArticleInstant(raw: String, referenceNow: Instant): Instant? {
-    val value = raw.trim()
-    if (value.isBlank()) {
-        return null
-    }
-    if (value == "刚刚") {
-        return referenceNow
-    }
-    Regex("""^(\d+)\s*分钟前$""").matchEntire(value)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let {
-        return referenceNow.minusSeconds(it * 60)
-    }
-    Regex("""^(\d+)\s*小时前$""").matchEntire(value)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let {
-        return referenceNow.minusSeconds(it * 3600)
-    }
-    runCatching { OffsetDateTime.parse(value).toInstant() }.getOrNull()?.let { return it }
-    runCatching { Instant.parse(value) }.getOrNull()?.let { return it }
-    val zone = ZoneId.of("Asia/Shanghai")
-    for (formatter in articleTimeFormats) {
-        runCatching { LocalDateTime.parse(value, formatter).atZone(zone).toInstant() }.getOrNull()?.let { return it }
-    }
-    return null
-}
 
 class YuqingViewModelFactory(
     private val sessionStore: SessionStore,

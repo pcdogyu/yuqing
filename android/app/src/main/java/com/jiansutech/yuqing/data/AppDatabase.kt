@@ -55,6 +55,9 @@ interface ArticleUserActionDao {
     @Upsert
     suspend fun upsert(entity: ArticleUserActionEntity)
 
+    @Query("DELETE FROM article_user_actions WHERE updated_at < :cutoff")
+    suspend fun deleteBefore(cutoff: Long): Int
+
     @Query("DELETE FROM article_user_actions")
     suspend fun clearAll()
 }
