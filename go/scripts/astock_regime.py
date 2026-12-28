@@ -94,7 +94,12 @@ def rank(r, state, policy):
     if policy.reject_risk and r["stage"] == "market_risk":
         return None
     if state == "down":
-        if r["strength"] <= r["market"]:
+        if policy.board == "rotation":
+            if not (-2 < r["strength"] <= r["market"] and r["bounce"] > r["intraday"]
+                    and r["market"] < r["move"] <= 3 and r["impulse"] is not None
+                    and r["impulse"] > 0):
+                return None
+        elif r["strength"] <= r["market"]:
             return None
         return base.priority(timing.RULE, r)
     if policy.board.endswith("strong"):
