@@ -1,0 +1,143 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pcdogyu/yuqing/go/internal/model"
+)
+
+func TestAuctionCutoff(t *testing.T) {
+	w := newWatch("2026-12-29", "morning", "")
+	start := w.signal.Add(-time.Minute)
+	row := model.AStockAuctionAmount{TradeDate: w.day, CaptureSlot: "0925", AuctionPrice: 5, AuctionAmount: 1e6, Code: "600000", CreatedAt: start, UpdatedAt: start, FetchedAt: start}
+	p := model.AStockAuctionListResult{Date: w.day, CaptureSlot: "0925", Total: 1, Items: []model.AStockAuctionAmount{row}}
+	ref := map[string]bool{row.Code: true}
+	if msg, bad := w.checkAuction(p, ref); bad {
+		t.Fatal(msg)
+	}
+	for _, name := range []string{"wrong-slot", "late", "stale", "duplicate", "no-volume", "incomplete"} {
+		q := p
+		q.Items = []model.AStockAuctionAmount{row}
+		switch name {
+		case "wrong-slot":
+			q.Items[0].CaptureSlot = "0929"
+		case "late":
+			q.Items[0].UpdatedAt = w.signal.Add(time.Second)
+		case "stale":
+			q.Items[0].FetchedAt = w.signal.Add(-3 * time.Minute)
+		case "duplicate":
+			q.Items = append(q.Items, row)
+			q.Total++
+		case "no-volume":
+			q.Items[0].AuctionAmount = 0
+		case "incomplete":
+			q.Total++
+		}
+		if _, bad := w.checkAuction(q, ref); !bad {
+			t.Fatal(name)
+		}
+	}
+}
+func TestTopicConsensus(t *testing.T) {
+	var a model.AStockRecommendationCandidateAuditRun
+	for i := 0; i <= 3; i++ {
+		r := model.AStockRecommendationCandidateAuditItem{Code: fmt.Sprint(600000 + i), MatchedHotspot: "银行", ScoreBreakdown: `[{"Label":"负面新闻","Score":-20,"Detail":"两条"},{"Label":"新闻热度","Score":5},{"Label":"热点关键词","Score":8}]`}
+		if i == 0 {
+			r.MatchedHotspot = ""
+			r.Sources = []string{"热点板块成分股"}
+		}
+		a.Items = append(a.Items, r)
+	}
+	if !votes(a, "600000", "银行") {
+		t.Fatal("unanimous")
+	}
+	a.Items[1].MatchedHotspot = "其他"
+	if votes(a, "600000", "银行") {
+		t.Fatal("conflict")
+	}
+	a.Items[1].MatchedHotspot = "银行"
+	a.Items[1].ScoreBreakdown = strings.Replace(a.Items[1].ScoreBreakdown, "两条", "三条", 1)
+	if votes(a, "600000", "银行") {
+		t.Fatal("detail mismatch")
+	}
+}
+
+type fakeTransport func(*http.Request) any
+
+func (f fakeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	raw, _ := json.Marshal(map[string]any{"data": f(r)})
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
+}
+func stub(t *testing.T, f fakeTransport) {
+	old := client.Transport
+	client.Transport = f
+	t.Cleanup(func() { client.Transport = old })
+}
+func TestDeadlineAndReplacedList(t *testing.T) {
+	w := newWatch("2026-12-29", "morning", "")
+	d := w.deadline
+	current := "600000"
+	stub(t, func(r *http.Request) any {
+		if r.Method != "GET" {
+			t.Fatal("must not trigger selection")
+		}
+		if strings.HasSuffix(r.URL.Path, "selections") {
+			return model.AStockRecommendationSelectionListResult{Found: true, StrategyDate: w.day, Period: w.period, UpdatedAt: d, Items: []model.AStockRecommendationSelection{{Code: current}}}
+		}
+		return model.AStockRecommendationSnapshot{StrategyDate: w.day, Period: w.period, Found: true, CreatedAt: d, UpdatedAt: d, BacktestStatus: "回调分层 v2 09:27", RecommendationsJSON: fmt.Sprintf(`[{"Code":"%s","Reason":"信号 09:27"}]`, current)}
+	})
+	w.publication(d)
+	if w.Errors != 2 {
+		t.Fatal(w.Seen, w.Errors)
+	}
+	current = "600001"
+	w.publication(w.refresh)
+	if !w.has("changed") {
+		t.Fatal("replaced roster")
+	}
+}
+func TestPauseIsNotFailure(t *testing.T) {
+	w := newWatch("2026-12-29", "afternoon", "")
+	stub(t, func(r *http.Request) any {
+		if strings.HasSuffix(r.URL.Path, "selections") {
+			return model.AStockRecommendationSelectionListResult{}
+		}
+		return model.AStockRecommendationSnapshot{Found: true, StrategyDate: w.day, Period: w.period, CreatedAt: w.signal, BacktestStatus: "回调分层 v2 · 13:15 暂停 · 行情过弱", RecommendationsJSON: "[]"}
+	})
+	w.publication(w.signal)
+	if w.Errors != 0 || !w.has("review") {
+		t.Fatal(w.Seen)
+	}
+}
+func TestIsolation(t *testing.T) {
+	w := newWatch("2026-12-29", "afternoon", "")
+	stub(t, func(r *http.Request) any {
+		return map[string]any{"found": true, "run": model.AStockRecommendationCandidateAuditRun{StrategyDate: w.day, Period: w.period, Phase: r.URL.Query().Get("phase"), ValidCandidateCount: 1, SelectedCount: 1, Items: []model.AStockRecommendationCandidateAuditItem{{Code: "600002", ExitStage: "event_isolated"}}}}
+	})
+	w.review("留空 1 · 午盘题材复核通过 0 · 单股异常隔离 1", []pick{{Code: "600002"}})
+	if w.Errors != 1 {
+		t.Fatal("isolated stock got through")
+	}
+}
+func TestJobEvidence(t *testing.T) {
+	w := newWatch("2026-12-29", "morning", "")
+	end := w.signal.Add(5 * time.Second)
+	stub(t, func(r *http.Request) any {
+		return []model.TaskRun{{ID: 5, TaskName: "a-stock-morning-recommendation-preview", StartedAt: w.signal, FinishedAt: &end, Status: "success"}}
+	})
+	w.tasks(end)
+	w.tasks(end)
+	if !w.has("trigger") || w.Errors != 0 {
+		t.Fatal(w.Seen)
+	}
+	w.due()
+	if !w.has("missing-popup") || !w.has("missing-snapshot") {
+		t.Fatal("missing evidence undetected")
+	}
+}
