@@ -125,7 +125,12 @@ def sector_ok(mode, x):
             "leader": positive and relative, "turn": x["bounce"] > 0 and relative}[mode]
 
 
-def features(windows, members, quotes):
+def original_candidate(row):
+    return base.priority(RULE, row) is not None
+
+
+def features(windows, members, quotes, *, universe=original_candidate):
+    """Compute point-in-time signals for the original pool or a supplied prefilter."""
     calendar = sorted(d for d, q in quotes.items() if any(c in q for c in INDICES))
     signals, options = {}, {}
     last_day, last_exit = None, None
@@ -150,7 +155,7 @@ def features(windows, members, quotes):
         signals[key] = market
         options[key] = []
         for r in rows:
-            if base.priority(RULE, r) is None:
+            if not universe(r):
                 continue
             sector = sector_signal(r["code"], groups, history[-1], quotes[day], time)
             options[key].append(dict(r, **market, **sector))
