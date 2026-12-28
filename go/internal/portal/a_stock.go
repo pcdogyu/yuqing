@@ -14393,6 +14393,7 @@ func aStockHotspotTopStockCandidates(hotspots []aStockHotspot, marketCandidates 
 func aStockHotspotTopStockCandidatesWithSettings(hotspots []aStockHotspot, marketCandidates []aStockMarketCandidate, settings model.AStockRecommendationAlgorithmSettings) aStockHotspotTopStockCandidateSet {
 	newsCandidates := newsDerivedAStockMarketCandidates(hotspots)
 	fallbackCandidates := sortedAStockHotspotFallbackCandidates(marketCandidates)
+	mergeAStockNewsCandidateAuctions(newsCandidates, fallbackCandidates)
 	nameResolver := newAStockRecommendationNameResolver(marketCandidates)
 	scoredCandidates := make([]aStockMarketCandidate, 0, len(newsCandidates)+minInt(settings.Auction.HotspotScoredCandidateLimit, len(fallbackCandidates)))
 	seen := make(map[string]struct{}, len(newsCandidates)+minInt(settings.Auction.HotspotScoredCandidateLimit, len(fallbackCandidates)))
@@ -14419,6 +14420,25 @@ func aStockHotspotTopStockCandidatesWithSettings(hotspots []aStockHotspot, marke
 	return aStockHotspotTopStockCandidateSet{
 		scored:   scoredCandidates,
 		fallback: fallbackCandidates,
+	}
+}
+
+// Merge before deduplication and the fallback cutoff, keeping the first
+// (best-ranked) auction for each stock in the original news order.
+func mergeAStockNewsCandidateAuctions(news, sortedAuctions []aStockMarketCandidate) {
+	if len(news) == 0 || len(sortedAuctions) == 0 {
+		return
+	}
+	positions := make(map[string]int, len(news))
+	for i, candidate := range news {
+		positions[candidate.Code] = i
+	}
+	for _, auction := range sortedAuctions {
+		if i, ok := positions[auction.Code]; ok {
+			news[i] = mergeAStockPriorityCandidate(news[i], auction)
+			markAStockCandidateSource(&news[i], aStockCandidateSourceAuction)
+			delete(positions, auction.Code)
+		}
 	}
 }
 
@@ -15275,11 +15295,13 @@ func aStockRecommendationCandidatesForLimitWithSettings(hotspots []aStockHotspot
 		}
 		return candidates
 	}
+	fallbackCandidates := sortedAStockHotspotFallbackCandidates(marketCandidates)
+	mergeAStockNewsCandidateAuctions(newsCandidates, fallbackCandidates)
 	for _, candidate := range newsCandidates {
 		markAStockCandidateSource(&candidate, aStockCandidateSourceNews)
 		appendCandidate(candidate)
 	}
-	for _, candidate := range sortedAStockHotspotFallbackCandidates(marketCandidates) {
+	for _, candidate := range fallbackCandidates {
 		if len(candidates) >= len(newsCandidates)+settings.Auction.HotspotScoredCandidateLimit {
 			break
 		}
@@ -16755,11 +16777,11 @@ func newsDerivedAStockMarketCandidates(hotspots []aStockHotspot) []aStockMarketC
 				}
 				entry, ok := aggregates[code]
 				if !ok {
+					// The slice preserves mention order. Only auction data can supply Rank.
 					entry = &aggregate{
 						Candidate: aStockMarketCandidate{
 							Code:     code,
 							Name:     name,
-							Rank:     len(order) + 1,
 							Fallback: true,
 						},
 						Keywords: make(map[string]struct{}),
