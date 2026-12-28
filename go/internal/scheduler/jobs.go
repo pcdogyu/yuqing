@@ -69,6 +69,10 @@ func (w *Worker) Jobs() []Job {
 			TimeoutSec:     int64(w.cfg.HTTPTimeout / time.Second),
 			RetryCount:     2,
 		}
+		if def.Name == "a-stock-morning-recommendation-preview" || def.Name == "a-stock-morning-recommendation-warmup" {
+			job.TimeoutSec = int64(aStockMorningHTTPTimeout / time.Second)
+			job.RetryCount = 0
+		}
 		if run, ok := lastRuns[def.Name]; ok {
 			job.LastStatus = run.Status
 			job.LastMessage = run.Message
@@ -181,10 +185,7 @@ func cronParser() cron.Parser {
 }
 
 func nextCronRun(spec string, from time.Time) (time.Time, error) {
-	location, err := time.LoadLocation("Asia/Shanghai")
-	if err != nil {
-		location = time.Local
-	}
+	location := aStockLocation()
 	schedules, err := parseCronSchedules(spec)
 	if err != nil {
 		return time.Time{}, err
@@ -411,7 +412,7 @@ func (w *Worker) jobDefinitions() []jobDefinition {
 		withJobMeta(jobDefinition{
 			Name:        "a-stock-morning-recommendation",
 			Group:       "a-stock",
-			Description: "A股上午推荐补全：09:32 抓取 08:00-09:26:59 财经新闻并补全推荐快照",
+			Description: "A股上午 09:32 仅刷新已锁定名单的回测快照，无名单时跳过",
 			Interval:    24 * time.Hour,
 			Enabled:     true,
 			Run:         w.runAStockMorningRecommendationFinal,
@@ -439,7 +440,7 @@ func (w *Worker) jobDefinitions() []jobDefinition {
 		withJobMeta(jobDefinition{
 			Name:        "a-stock-afternoon-recommendation",
 			Group:       "a-stock",
-			Description: "A股下午 13:15 首根行情确认后发布分层推荐",
+			Description: "A股下午 13:15:15 确认首根行情后发布分层推荐",
 			Interval:    24 * time.Hour,
 			Enabled:     true,
 			Run: func(ctx context.Context) error {
@@ -487,7 +488,7 @@ func (w *Worker) jobDefinitions() []jobDefinition {
 			Run: func(ctx context.Context) error {
 				return w.runAStockExactSnapshotBackfill(ctx)
 			},
-		}, "AStockExactSnapshotBackfill", "0 29 2 * * ?; 0 29 9 * * ?; 0 59 12 * * ?; 0 35 15 * * ?"),
+		}, "AStockExactSnapshotBackfill", "0 29 2 * * ?; 0 59 12 * * ?; 0 35 15 * * ?"),
 		withJobMeta(jobDefinition{
 			Name:        "hotspot-switching-snapshot-refresh",
 			Group:       "content",

@@ -695,6 +695,37 @@ func TestAStockAuctionAmountsUpsertAndList(t *testing.T) {
 	}
 }
 
+func TestAStockAuctionAmountsItemsOnly(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	const date = "2026-07-14"
+	items := []model.AStockAuctionAmount{
+		{CaptureSlot: "0925", Code: "600001", Name: "示例甲", AuctionPrice: 10, AuctionVolume: 20, AuctionAmount: 200},
+		{CaptureSlot: "0925", Code: "600002", Name: "示例乙", AuctionPrice: 20, AuctionVolume: 20, AuctionAmount: 400},
+		{CaptureSlot: "0925", Code: "000001", Name: "示例丙", AuctionPrice: 40, AuctionVolume: 20, AuctionAmount: 800},
+	}
+	if _, err := store.UpsertAStockAuctionAmounts(ctx, date, items, true); err != nil {
+		t.Fatal(err)
+	}
+	filter := model.AStockAuctionFilter{Date: date, CaptureSlot: "0925", Keyword: "600", Page: 2, PageSize: 1, ItemsOnly: true}
+	got, err := store.ListAStockAuctionAmounts(ctx, filter)
+	if err != nil || got.Page != 2 || got.PageSize != 1 || got.Total != 2 || len(got.Items) != 1 ||
+		got.Items[0].Code != "600001" || got.Items[0].AuctionPrice != 10 || got.SummaryCount != 0 || got.LatestDate != "" {
+		t.Fatalf("items-only count, filter or ordering changed: %+v err=%v", got, err)
+	}
+	filter.CaptureSlot = "0920"
+	got, err = store.ListAStockAuctionAmounts(ctx, filter)
+	if err != nil || got.CaptureSlot != "0920" || got.Total != 0 || len(got.Items) != 0 {
+		t.Fatalf("unexpected slot substitution: %+v err=%v", got, err)
+	}
+	for _, f := range []model.AStockAuctionFilter{{Date: date, ItemsOnly: true}, {CaptureSlot: "0925", ItemsOnly: true}} {
+		got, err = store.ListAStockAuctionAmounts(ctx, f)
+		if err != nil || got.LatestDate != date || got.SummaryCount != 3 || len(got.TrendSeries["0925"]) != 1 {
+			t.Fatalf("items-only should require an explicit date and slot: %+v err=%v", got, err)
+		}
+	}
+}
+
 func TestAStockAuctionAmountsKeepCaptureSlots(t *testing.T) {
 	store := newTestStore(t)
 	ctx := context.Background()
@@ -1195,6 +1226,39 @@ func TestAStockRecommendationPerformanceUsesShadowSnapshots(t *testing.T) {
 	}
 	if summary.Strategy != "t1_shadow_v1" || summary.RecommendationCount != 1 || summary.SampleCount != 1 || summary.WinCount != 1 || summary.WinRate != 1 {
 		t.Fatalf("unexpected shadow summary: %+v", summary)
+	}
+}
+
+func TestAStockRecommendationSelectionsMorningDeadline(t *testing.T) {
+	cutoff, ok := AStockSelectionDeadline("2026-12-29", "morning")
+	if !ok || !cutoff.Equal(time.Date(2026, 12, 29, 1, 30, 0, 0, time.UTC)) {
+		t.Fatalf("expected 09:30 Shanghai cutoff, got %v", cutoff)
+	}
+	for _, tc := range [][2]string{{"2026-12-28", "morning"}, {"2026-12-29", "afternoon"}, {"2026-12-29", "evening"}} {
+		if _, guarded := AStockSelectionDeadline(tc[0], tc[1]); guarded {
+			t.Fatalf("unexpected cutoff for %v", tc)
+		}
+	}
+	store := newTestStore(t)
+	ctx := context.Background()
+	set := model.AStockRecommendationSelectionSet{
+		StrategyDate: "2099-12-29", Period: "morning",
+		Items: []model.AStockRecommendationSelection{{Code: "600001", Name: "示例股份"}},
+	}
+	if _, err := store.UpsertAStockRecommendationSelections(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancel()
+	for _, items := range [][]model.AStockRecommendationSelection{nil, {{Code: "600002"}}} {
+		set.Items = items
+		if _, err := store.UpsertAStockRecommendationSelections(expired, set); err != context.DeadlineExceeded {
+			t.Fatalf("expired change allowed: %v", err)
+		}
+	}
+	list, err := store.ListAStockRecommendationSelections(ctx, set.StrategyDate, set.Period)
+	if err != nil || len(list.Items) != 1 || list.Items[0].Code != "600001" {
+		t.Fatalf("locked roster changed: %+v, err=%v", list, err)
 	}
 }
 

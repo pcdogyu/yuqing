@@ -134,6 +134,7 @@ type Server struct {
 	aStockCacheMu   sync.Mutex
 	aStockRobustMu  sync.Mutex
 	robustQuotes    aStockRobustQuoteCache
+	robustMorning   aStockMorningCache
 	aStockAuctions  map[string]aStockServerAuctionCacheEntry
 	aStockArticles  map[string]aStockServerArticlesCacheEntry
 	aStockFragments map[string]aStockServerFragmentCacheEntry

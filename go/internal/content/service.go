@@ -1323,6 +1323,7 @@ func (s *Service) handleListAStockAuctionAmounts(w http.ResponseWriter, r *http.
 	filter := model.AStockAuctionFilter{
 		Date:        strings.TrimSpace(r.URL.Query().Get("date")),
 		CaptureSlot: strings.TrimSpace(r.URL.Query().Get("capture_slot")),
+		ItemsOnly:   strings.TrimSpace(r.URL.Query().Get("items_only")) == "1",
 		Keyword:     strings.TrimSpace(nonEmpty(r.URL.Query().Get("keyword"), r.URL.Query().Get("code"))),
 		Page:        apiutil.IntQuery(r, "page", 1),
 		PageSize:    apiutil.IntQuery(r, "page_size", 50),
@@ -1945,8 +1946,23 @@ func (s *Service) handleUpsertAStockRecommendationSelections(w http.ResponseWrit
 		apiutil.WriteJSON(w, http.StatusBadRequest, "strategy_date and period required", nil)
 		return
 	}
-	result, err := s.store.UpsertAStockRecommendationSelections(r.Context(), selectionSet)
+	ctx := r.Context()
+	deadline, guarded := sqlitestore.AStockSelectionDeadline(selectionSet.StrategyDate, selectionSet.Period)
+	if guarded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+		if ctx.Err() != nil {
+			apiutil.WriteJSON(w, http.StatusConflict, "morning selection window closed", nil)
+			return
+		}
+	}
+	result, err := s.store.UpsertAStockRecommendationSelections(ctx, selectionSet)
 	if err != nil {
+		if guarded && (ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded)) {
+			apiutil.WriteJSON(w, http.StatusConflict, "morning selection window closed", nil)
+			return
+		}
 		apiutil.WriteJSON(w, http.StatusInternalServerError, err.Error(), nil)
 		return
 	}

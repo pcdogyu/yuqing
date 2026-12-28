@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pcdogyu/yuqing/go/internal/astockcalendar"
 	"github.com/pcdogyu/yuqing/go/internal/astockcode"
 	"github.com/pcdogyu/yuqing/go/internal/model"
 )
@@ -255,6 +256,17 @@ func normalizeAStockRecommendationJSONArray(raw string) string {
 	return raw
 }
 
+// AStockSelectionDeadline applies only to the locked morning roster. The
+// deadline is on the strategy date, independent of client-supplied timestamps.
+func AStockSelectionDeadline(strategyDate, period string) (time.Time, bool) {
+	if period != "morning" || strategyDate < "2026-12-29" {
+		return time.Time{}, false
+	}
+	// An invalid date yields an already expired deadline.
+	cutoff, _ := time.ParseInLocation("2006-01-02 15:04", strategyDate+" 09:30", astockcalendar.Location())
+	return cutoff, true
+}
+
 func (s *Store) UpsertAStockRecommendationSelections(ctx context.Context, selectionSet model.AStockRecommendationSelectionSet) (model.AStockRecommendationSelectionUpsertResult, error) {
 	result := model.AStockRecommendationSelectionUpsertResult{}
 	strategyDate := strings.TrimSpace(selectionSet.StrategyDate)
@@ -262,12 +274,28 @@ func (s *Store) UpsertAStockRecommendationSelections(ctx context.Context, select
 	if strategyDate == "" || period == "" {
 		return result, nil
 	}
+	deadline, guarded := AStockSelectionDeadline(strategyDate, period)
+	if guarded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+	}
 	items := normalizeAStockRecommendationSelections(strategyDate, period, selectionSet.Items)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return result, err
 	}
 	defer tx.Rollback()
+	commit := func() error {
+		// Check wall time too, in case the context's timer has not run yet.
+		if guarded && !time.Now().Before(deadline) {
+			return context.DeadlineExceeded
+		}
+		return tx.Commit()
+	}
 
 	existingCreatedAt := make(map[string]time.Time)
 	rows, err := tx.QueryContext(ctx, `
@@ -297,7 +325,7 @@ WHERE strategy_date = ? AND period = ?`,
 		if _, err := tx.ExecContext(ctx, `DELETE FROM a_stock_recommendation_selections WHERE strategy_date = ? AND period = ?`, strategyDate, period); err != nil {
 			return result, err
 		}
-		if err := tx.Commit(); err != nil {
+		if err := commit(); err != nil {
 			return result, err
 		}
 		return result, nil
@@ -362,7 +390,7 @@ ON CONFLICT(strategy_date, period, code) DO UPDATE SET
 			return result, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commit(); err != nil {
 		return result, err
 	}
 	result.Total = len(items)

@@ -25,6 +25,7 @@ type Worker struct {
 	cfg                    config.Config
 	client                 *resty.Client
 	crawlClient            *resty.Client
+	aStockMorningClient    *resty.Client
 	holdingClient          *resty.Client
 	stockResearchPDFClient *resty.Client
 	store                  *sqlitestore.Store
@@ -49,6 +50,11 @@ func NewWorker(cfg config.Config) *Worker {
 			SetHeader("X-Service-Token", cfg.ServiceToken),
 		crawlClient: resty.New().
 			SetTimeout(crawlTimeout).
+			SetHeader("X-Service-Token", cfg.ServiceToken),
+		// The exchange-clock deadline bounds confirmation, without the
+		// shorter crawler timeout or automatic retries of a publish request.
+		aStockMorningClient: resty.New().
+			SetTimeout(aStockMorningHTTPTimeout).
 			SetHeader("X-Service-Token", cfg.ServiceToken),
 		holdingClient: resty.New().
 			SetTimeout(aStockHoldingsHTTPTimeout(crawlTimeout)).
@@ -75,8 +81,8 @@ func (w *Worker) Run(ctx context.Context) {
 
 	location, err := time.LoadLocation("Asia/Shanghai")
 	if err != nil {
-		log.Warn().Err(err).Msg("load scheduler timezone failed, falling back to local timezone")
-		location = time.Local
+		log.Warn().Err(err).Msg("load scheduler timezone failed, falling back to UTC+8")
+		location = time.FixedZone("UTC+8", 8*60*60)
 	}
 	runner := cron.New(
 		cron.WithLocation(location),

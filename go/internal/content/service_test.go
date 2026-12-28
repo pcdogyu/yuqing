@@ -331,6 +331,20 @@ func TestAStockAuctionAmountAPIUpsertsAndLists(t *testing.T) {
 	if len(envelope.Data.Trend) != 1 || envelope.Data.Trend[0].CaptureSlot != "0929" || envelope.Data.Trend[0].TotalAmount != 5876080 {
 		t.Fatalf("expected 0925 list response to keep 0929 history trend, got %+v", envelope.Data.Trend)
 	}
+	fastReq := httptest.NewRequest(http.MethodGet, "/api/v1/a-stock/auction?date=2026-06-16&capture_slot=0925&items_only=1&page=1&page_size=6000", nil)
+	fastRR := httptest.NewRecorder()
+	router.ServeHTTP(fastRR, fastReq)
+	var fast struct {
+		Data model.AStockAuctionListResult `json:"data"`
+	}
+	if err := json.Unmarshal(fastRR.Body.Bytes(), &fast); err != nil || fastRR.Code != http.StatusOK {
+		t.Fatalf("auction items response: %v %s", err, fastRR.Body.String())
+	}
+	if got := fast.Data; got.Date != "2026-06-16" || got.CaptureSlot != "0925" || got.Total != 1 || got.PageSize != 6000 ||
+		len(got.Items) != 1 || got.Items[0] != envelope.Data.Items[0] || got.LatestDate != "" || len(got.Dates) != 0 ||
+		got.TotalAmount != 0 || got.SummaryCount != 0 || got.MaxItem != nil || got.FetchedAt != nil || len(got.TrendSeries)+len(got.Trend) != 0 {
+		t.Fatalf("unexpected auction items response: %+v", got)
+	}
 
 	legacyPayload := `{"date":"2026-06-15","capture_slot":"0930","items":[{"code":"600000","name":"浦发银行","auction_price":8.8,"auction_volume":90000,"auction_amount":930000,"source":"eastmoney_clist","status":"ok"}],"replace":true}`
 	legacyPostReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/a-stock/auction", strings.NewReader(legacyPayload))
@@ -651,6 +665,49 @@ func TestAStockBacktestRefreshPriceAPIProxiesToGateway(t *testing.T) {
 	}
 	if envelope.Data.Summary != "价格已刷新" || !envelope.Data.Snapshot.Found || envelope.Data.Snapshot.Period != "morning" {
 		t.Fatalf("unexpected proxy response: %+v", envelope.Data)
+	}
+}
+
+type selectionDeadlineStore struct {
+	Store
+	called   bool
+	deadline time.Time
+	err      error
+}
+
+func (s *selectionDeadlineStore) UpsertAStockRecommendationSelections(ctx context.Context, _ model.AStockRecommendationSelectionSet) (model.AStockRecommendationSelectionUpsertResult, error) {
+	s.called = true
+	s.deadline, _ = ctx.Deadline()
+	return model.AStockRecommendationSelectionUpsertResult{}, s.err
+}
+
+func TestAStockRecommendationSelectionsAPIMorningDeadline(t *testing.T) {
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	for _, tc := range []struct {
+		date, period string
+		ctx          context.Context
+		storeErr     error
+		status       int
+		called       bool
+	}{
+		{"2099-12-29", "morning", context.Background(), nil, http.StatusOK, true},
+		{"2099-12-29", "morning", expired, nil, http.StatusConflict, false},
+		{"2099-12-29", "morning", context.Background(), context.DeadlineExceeded, http.StatusConflict, true},
+		{"2099-12-29", "afternoon", context.Background(), nil, http.StatusOK, true},
+		{"2026-12-28", "morning", context.Background(), nil, http.StatusOK, true},
+	} {
+		store := &selectionDeadlineStore{err: tc.storeErr}
+		payload := fmt.Sprintf(`{"strategy_date":"%s","period":"%s","items":[]}`, tc.date, tc.period)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/internal/a-stock/recommendation-selections", strings.NewReader(payload))
+		rr := httptest.NewRecorder()
+		NewService(config.Config{}, store).handleUpsertAStockRecommendationSelections(rr, req.WithContext(tc.ctx))
+		if rr.Code != tc.status || store.called != tc.called {
+			t.Fatalf("request %+v: called=%t response=%d", tc, store.called, rr.Code)
+		}
+		if want, _ := sqlitestore.AStockSelectionDeadline(tc.date, tc.period); store.called && !store.deadline.Equal(want) {
+			t.Fatalf("unexpected store deadline for %s %s: %v", tc.date, tc.period, store.deadline)
+		}
 	}
 }
 

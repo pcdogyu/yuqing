@@ -225,6 +225,12 @@ func (s *Store) ListAStockAuctionAmounts(ctx context.Context, filter model.AStoc
 	requestedCaptureSlot := strings.TrimSpace(filter.CaptureSlot)
 	filter.CaptureSlot = normalizeAStockAuctionCaptureSlot(filter.CaptureSlot)
 	result := model.AStockAuctionListResult{Page: filter.Page, PageSize: filter.PageSize, Keyword: strings.TrimSpace(filter.Keyword)}
+	// The pre-open selector needs one exact capture. Do not scan historical
+	// trends or substitute an adjacent slot when the requested one is absent.
+	if filter.ItemsOnly && strings.TrimSpace(filter.Date) != "" && filter.CaptureSlot != "" {
+		result.Date, result.CaptureSlot = strings.TrimSpace(filter.Date), filter.CaptureSlot
+		return s.listAStockAuctionItems(ctx, result, true)
+	}
 	dates, err := s.latestAStockAuctionDates(ctx, 7)
 	if err != nil {
 		return result, err
@@ -265,7 +271,10 @@ func (s *Store) ListAStockAuctionAmounts(ctx context.Context, filter model.AStoc
 		result.Items = []model.AStockAuctionAmount{}
 		return result, nil
 	}
+	return s.listAStockAuctionItems(ctx, result, false)
+}
 
+func (s *Store) listAStockAuctionItems(ctx context.Context, result model.AStockAuctionListResult, itemsOnly bool) (model.AStockAuctionListResult, error) {
 	where := withAStockAuctionSHSZWhere(`WHERE trade_date = ? AND capture_slot = ?`)
 	args := []any{result.Date, result.CaptureSlot}
 	keyword := result.Keyword
@@ -278,12 +287,14 @@ func (s *Store) ListAStockAuctionAmounts(ctx context.Context, filter model.AStoc
 		return result, err
 	}
 
-	if err := s.loadAStockAuctionSummary(ctx, &result); err != nil {
-		return result, err
+	if !itemsOnly {
+		if err := s.loadAStockAuctionSummary(ctx, &result); err != nil {
+			return result, err
+		}
 	}
 
-	offset := (filter.Page - 1) * filter.PageSize
-	queryArgs := append(args, filter.PageSize, offset)
+	offset := (result.Page - 1) * result.PageSize
+	queryArgs := append(args, result.PageSize, offset)
 	rows, err := s.db.QueryContext(ctx, `
 SELECT trade_date, capture_slot, code, name, auction_price, auction_volume, auction_amount, source, status, fetched_at, created_at, updated_at
 FROM a_stock_auction_amounts `+where+`
@@ -293,7 +304,7 @@ LIMIT ? OFFSET ?`, queryArgs...)
 		return result, err
 	}
 	defer rows.Close()
-	items := make([]model.AStockAuctionAmount, 0, filter.PageSize)
+	items := make([]model.AStockAuctionAmount, 0, result.PageSize)
 	for rows.Next() {
 		item, scanErr := scanAStockAuctionAmount(rows)
 		if scanErr != nil {

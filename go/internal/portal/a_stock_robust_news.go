@@ -1,6 +1,7 @@
 package portal
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -22,6 +23,7 @@ var (
 	aStockNewsProfitDrop     = regexp.MustCompile(`净利(?:润)?.{0,24}?(?:下滑|下降|减少|下跌|降幅|大降|降)\s*(\d+(?:\.\d+)?)\s*[%％]`)
 	aStockNewsSentence       = regexp.MustCompile(`[。！？；;\n]`)
 	aStockNewsClause         = regexp.MustCompile(`[，,]`)
+	aStockNewsPositiveCount  = regexp.MustCompile(`^负面新闻\s+[1-9]\d*\s+条`)
 )
 
 type aStockNewsRisk int
@@ -147,6 +149,10 @@ func aStockNewsKnown(item model.Item, start, entry time.Time, loc *time.Location
 // The display cache omits non-market items and does not retain page totals.
 // Verify the raw lite pages here, including IDs of items outside the as-of cut.
 func (s *Server) loadAStockRobustNews(previousClose, entry time.Time) (aStockRobustNews, error) {
+	return s.loadAStockRobustNewsWithContext(context.Background(), previousClose, entry)
+}
+
+func (s *Server) loadAStockRobustNewsWithContext(work context.Context, previousClose, entry time.Time) (aStockRobustNews, error) {
 	if previousClose.IsZero() || !previousClose.Before(entry) {
 		return aStockRobustNews{}, fmt.Errorf("新闻复核窗口无效")
 	}
@@ -155,9 +161,12 @@ func (s *Server) loadAStockRobustNews(previousClose, entry time.Time) (aStockRob
 	seen := make(map[int64]struct{})
 	total := 0
 	for page := 1; page <= aStockArticleFetchMaxPages; page++ {
+		if err := work.Err(); err != nil {
+			return aStockRobustNews{}, err
+		}
 		var result model.ItemListResult
 		query := aStockWindowArticlesQuery("captured_at", previousClose, entry, page, 4000)
-		if err := s.getJSON(s.cfg.ContentURL+query, &result); err != nil {
+		if err := s.getJSONWithContext(work, s.cfg.ContentURL+query, &result); err != nil {
 			return aStockRobustNews{}, fmt.Errorf("新闻复核第 %d 页失败: %w", page, err)
 		}
 		if page == 1 {
@@ -179,6 +188,9 @@ func (s *Server) loadAStockRobustNews(previousClose, entry time.Time) (aStockRob
 				id: item.ID, title: strings.ToLower(item.Title), summary: strings.ToLower(item.Summary),
 				tags: item.TagFlags,
 			})
+		}
+		if err := work.Err(); err != nil {
+			return aStockRobustNews{}, err
 		}
 		if len(seen) == total {
 			if len(screen.articles) == 0 {
@@ -249,8 +261,7 @@ func aStockNewsTopicConfirmed(rec aStockRecommendation, candidate aStockMarketCa
 		case "负面新闻":
 			// issuer_only requires a positive original count and an identified
 			// topic. The reconstructed topic can have a different count.
-			var expected int
-			if n, err := fmt.Sscanf(part.Detail, "负面新闻 %d 条", &expected); negative || err != nil || n != 1 || expected <= 0 {
+			if negative || !aStockNewsPositiveCount.MatchString(part.Detail) {
 				return false
 			}
 			negative = true

@@ -22,6 +22,7 @@ var aStockRecommendationSources = astocknews.SourceTypes()
 const (
 	aStockIncrementalNewsLookback  = 30 * time.Minute
 	aStockIncrementalNewsLookahead = 2 * time.Minute
+	aStockMorningHTTPTimeout       = 150 * time.Second
 )
 
 var (
@@ -59,6 +60,7 @@ type aStockRecommendationRunOptions struct {
 	RecordPopupReady bool
 	SkipShadow       bool
 	RetryLock        bool
+	RequireLocked    bool
 }
 
 func (w *Worker) runAStockRecommendation(ctx context.Context, period string, phase string) error {
@@ -69,8 +71,31 @@ func (w *Worker) runAStockRecommendation(ctx context.Context, period string, pha
 	return w.runAStockRecommendationForDate(ctx, time.Now().In(location).Format("2006-01-02"), period, phase)
 }
 
+// Use the exchange clock even on a delayed start or a manual scheduler run.
+// Free the generation lock before the 09:25 capture and leave half a minute
+// after the confirmation request for publication and client polling.
+func aStockMorningDeadline(now time.Time, warmup bool) (time.Time, error) {
+	now = now.In(aStockLocation())
+	start, end := 27, 29
+	if warmup {
+		start, end = 20, 24
+	}
+	from := time.Date(now.Year(), now.Month(), now.Day(), 9, start, 0, 0, now.Location())
+	until := time.Date(now.Year(), now.Month(), now.Day(), 9, end, 30, 0, now.Location())
+	if now.Before(from) || !now.Before(until) {
+		return time.Time{}, jobSkippedError{message: fmt.Sprintf("a-stock morning task outside %s-%s", from.Format("15:04:05"), until.Format("15:04:05"))}
+	}
+	return until, nil
+}
+
 func (w *Worker) runAStockMorningRecommendationWarmup(ctx context.Context) error {
-	return w.runAStockMorningRecommendationWarmupForDate(ctx, time.Now().In(aStockLocation()).Format("2006-01-02"))
+	until, err := aStockMorningDeadline(time.Now(), true)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	return w.runAStockMorningRecommendationWarmupForDate(ctx, until.Format("2006-01-02"))
 }
 
 func (w *Worker) runAStockMorningRecommendationWarmupForDate(ctx context.Context, strategyDate string) error {
@@ -81,7 +106,13 @@ func (w *Worker) runAStockMorningRecommendationWarmupForDate(ctx context.Context
 }
 
 func (w *Worker) runAStockMorningRecommendationPreview(ctx context.Context) error {
-	return w.runAStockMorningRecommendationPreviewForDate(ctx, time.Now().In(aStockLocation()).Format("2006-01-02"))
+	until, err := aStockMorningDeadline(time.Now(), false)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	return w.runAStockMorningRecommendationPreviewForDate(ctx, until.Format("2006-01-02"))
 }
 
 func (w *Worker) runAStockMorningRecommendationPreviewForDate(ctx context.Context, strategyDate string) error {
@@ -94,12 +125,18 @@ func (w *Worker) runAStockMorningRecommendationPreviewForDate(ctx context.Contex
 }
 
 func (w *Worker) runAStockMorningRecommendationFinal(ctx context.Context) error {
-	return w.runAStockMorningRecommendationFinalForDate(ctx, time.Now().In(aStockLocation()).Format("2006-01-02"))
+	now := time.Now().In(aStockLocation())
+	if now.Format("15:04") < "09:30" {
+		return jobSkippedError{message: "a-stock morning refresh waits until market open"}
+	}
+	return w.runAStockMorningRecommendationFinalForDate(ctx, now.Format("2006-01-02"))
 }
 
 func (w *Worker) runAStockMorningRecommendationFinalForDate(ctx context.Context, strategyDate string) error {
 	return w.runAStockRecommendationForDateWithOptions(ctx, strategyDate, "morning", "final", aStockRecommendationRunOptions{
-		RetryLock: true,
+		RetryLock:     true,
+		SkipShadow:    true,
+		RequireLocked: true,
 	})
 }
 
@@ -233,7 +270,11 @@ func (w *Worker) runAStockBacktestRefreshForDate(ctx context.Context, strategyDa
 }
 
 func (w *Worker) runAStockExactSnapshotBackfill(ctx context.Context) error {
-	return w.runAStockExactSnapshotBackfillAt(ctx, time.Now().In(aStockLocation()), aStockExactSnapshotBackfillMaxPerRun)
+	now := time.Now().In(aStockLocation())
+	if now.Hour() == 9 && now.Minute() >= 20 && now.Minute() < 30 {
+		return jobSkippedError{message: "a-stock backfill disabled during morning confirmation"}
+	}
+	return w.runAStockExactSnapshotBackfillAt(ctx, now, aStockExactSnapshotBackfillMaxPerRun)
 }
 
 func (w *Worker) runAStockExactSnapshotBackfillAt(ctx context.Context, now time.Time, maxGenerate int) error {
@@ -519,27 +560,47 @@ func aStockSnapshotHasRecommendations(snapshot model.AStockRecommendationSnapsho
 
 func (w *Worker) runAStockAuctionCrawl(ctx context.Context) error {
 	start := time.Now().In(aStockLocation())
-	err := w.runAStockAuctionCrawlAt(ctx, start)
-	// Retry a failed 09:25 capture at most once, while the pre-open
-	// source is still usable. Never relabel a later session as an auction.
-	if err == nil || aStockAuctionCaptureSlotForTime(start) != "0925" || ctx.Err() != nil {
+	if aStockAuctionCaptureSlotForTime(start) != "0925" {
+		return w.runAStockAuctionCrawlAt(ctx, start)
+	}
+	// Bound the first attempt too. A slow first response used to consume
+	// the whole two-minute window and could overwrite the signal afterwards.
+	deadline := time.Date(start.Year(), start.Month(), start.Day(), 9, 26, 55, 0, start.Location())
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	// The upstream quote source is sampled at request time. Let the 09:25
+	// match reach the feed before the first forced full-market fetch.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(2 * time.Second):
+	}
+	first, stop := context.WithTimeout(ctx, 85*time.Second)
+	err := w.runAStockAuctionCrawlAt(first, start)
+	stop()
+	if err == nil || ctx.Err() != nil {
 		return err
 	}
 	if _, skipped := err.(jobSkippedError); skipped {
 		return err
 	}
-	deadline := time.Date(start.Year(), start.Month(), start.Day(), 9, 27, 0, 0, start.Location())
-	if time.Until(deadline) < 30*time.Second {
+	if time.Until(deadline) < 15*time.Second {
 		return err
 	}
-	retry, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-	return w.runAStockAuctionCrawlAt(retry, start)
+	// A zero-price response at exactly 09:25 can precede the uncross.
+	log.Warn().Err(err).Msg("retrying 09:25 auction before signal cutoff")
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(2 * time.Second):
+		return w.runAStockAuctionCrawlAt(ctx, start)
+	}
 }
 
 func (w *Worker) runAStockAuctionCrawlAt(ctx context.Context, now time.Time) error {
 	captureSlot := aStockAuctionCaptureSlotForTime(now)
-	status, err := w.loadAStockTradingDayStatus(ctx, "")
+	day := now.In(aStockLocation()).Format("2006-01-02")
+	status, err := w.loadAStockTradingDayStatus(ctx, day)
 	if err != nil {
 		return fmt.Errorf("a-stock auction crawl trading-day check failed: %w", err)
 	}
@@ -550,7 +611,10 @@ func (w *Worker) runAStockAuctionCrawlAt(ctx context.Context, now time.Time) err
 		}
 		return jobSkippedError{message: fmt.Sprintf("a-stock auction crawl skipped for %s: %s", nonEmpty(status.Date, time.Now().In(aStockLocation()).Format("2006-01-02")), message)}
 	}
-	result, err := w.runAStockAuctionCrawlForDateResult(ctx, "", captureSlot)
+	if captureSlot == "0925" && status.Date != day {
+		return fmt.Errorf("a-stock auction calendar date mismatch for %s", day)
+	}
+	result, err := w.runAStockAuctionCapture(ctx, "", captureSlot, now)
 	if err != nil {
 		return err
 	}
@@ -727,6 +791,10 @@ func normalizeAStockAuctionCaptureSlot(value string) string {
 }
 
 func (w *Worker) runAStockAuctionCrawlForDateResult(ctx context.Context, tradeDate string, captureSlot string) (aStockAuctionCrawlResult, error) {
+	return w.runAStockAuctionCapture(ctx, tradeDate, captureSlot, time.Now())
+}
+
+func (w *Worker) runAStockAuctionCapture(ctx context.Context, tradeDate string, captureSlot string, started time.Time) (aStockAuctionCrawlResult, error) {
 	captureSlot = normalizeAStockAuctionCaptureSlot(captureSlot)
 	baseURL := strings.TrimRight(strings.TrimSpace(w.cfg.AStockAuctionURL), "/")
 	if baseURL == "" {
@@ -762,6 +830,11 @@ func (w *Worker) runAStockAuctionCrawlForDateResult(ctx context.Context, tradeDa
 	if payload.Date == "" {
 		payload.Date = tradeDate
 	}
+	started = started.In(aStockLocation())
+	auctionStart := time.Date(started.Year(), started.Month(), started.Day(), 9, 25, 0, 0, started.Location())
+	if captureSlot == "0925" && payload.Date != started.Format("2006-01-02") {
+		return aStockAuctionCrawlResult{}, fmt.Errorf("unexpected 09:25 auction date %q", payload.Date)
+	}
 	for i := range payload.Items {
 		if payload.Items[i].TradeDate == "" {
 			payload.Items[i].TradeDate = payload.Date
@@ -769,15 +842,27 @@ func (w *Worker) runAStockAuctionCrawlForDateResult(ctx context.Context, tradeDa
 		if payload.Items[i].CaptureSlot == "" {
 			payload.Items[i].CaptureSlot = captureSlot
 		}
-		if payload.Items[i].FetchedAt.IsZero() {
+		if captureSlot != "0925" && payload.Items[i].FetchedAt.IsZero() {
 			payload.Items[i].FetchedAt = time.Now().UTC()
 		}
 	}
 	repairAStockAuctionPayloadItemNames(payload.Items, payload.CodeNames)
 	payload.Items = filterAStockAuctionPayloadItems(payload.Items)
+	if captureSlot == "0925" {
+		// Keep provider timestamps. Never retag a stale cache, another
+		// capture slot or a later intraday print as a confirmed auction.
+		valid := payload.Items[:0]
+		for _, item := range payload.Items {
+			if item.TradeDate == payload.Date && item.CaptureSlot == captureSlot &&
+				!item.FetchedAt.Before(auctionStart) && !item.FetchedAt.After(auctionStart.Add(2*time.Minute)) {
+				valid = append(valid, item)
+			}
+		}
+		payload.Items = valid
+	}
 	okCount := 0
 	for _, item := range payload.Items {
-		if isUsableAStockAuctionItem(item) {
+		if isUsableAStockAuctionItem(item) && (captureSlot != "0925" || item.AuctionPrice > 0) {
 			okCount++
 		}
 	}
@@ -786,6 +871,8 @@ func (w *Worker) runAStockAuctionCrawlForDateResult(ctx context.Context, tradeDa
 		if message == "" {
 			if len(payload.Items) == 0 {
 				message = "AKShare 集合竞价接口未返回明细，未写入业务库"
+			} else if captureSlot == "0925" {
+				message = fmt.Sprintf("09:25 集合竞价返回 %d 条明细，但无有效价格和成交数据，未写入业务库", len(payload.Items))
 			} else {
 				message = fmt.Sprintf("AKShare 集合竞价接口返回 %d 条明细，但有效成交额/成交量为 0，未写入业务库", len(payload.Items))
 			}
@@ -1885,14 +1972,18 @@ func aStockHoldingsHTTPTimeout(base time.Duration) time.Duration {
 
 func (w *Worker) runAStockRecommendationForDate(ctx context.Context, strategyDate string, period string, phase string) error {
 	return w.runAStockRecommendationForDateWithOptions(ctx, strategyDate, period, phase, aStockRecommendationRunOptions{
-		RecordPopupReady: normalizeAStockRecommendationPhase(phase) == "preopen",
+		RecordPopupReady: normalizeAStockRecommendationPeriod(period) == "morning" && normalizeAStockRecommendationPhase(phase) == "preopen",
 	})
 }
 
 func (w *Worker) runAStockRecommendationForDateWithOptions(ctx context.Context, strategyDate string, period string, phase string, opts aStockRecommendationRunOptions) error {
+	confirm := opts.RecordPopupReady && opts.SkipWindowCrawl
 	var unlock func()
 	var lockErr error
-	if opts.RetryLock {
+	if confirm && normalizeAStockRecommendationPeriod(period) == "morning" {
+		// Avoid spending an entire 15s retry interval on a brief lock conflict.
+		unlock, lockErr = w.tryLockAStockRecommendationGenerationWithRetry(ctx, "a-stock morning confirmation", 100, 100*time.Millisecond)
+	} else if opts.RetryLock {
 		unlock, lockErr = w.tryLockAStockRecommendationGenerationWithRetry(ctx, "a-stock recommendation", aStockRecommendationLockRetryAttempts, aStockRecommendationLockRetryDelay)
 	} else {
 		unlock, lockErr = w.tryLockAStockRecommendationGeneration("a-stock recommendation")
@@ -1902,9 +1993,18 @@ func (w *Worker) runAStockRecommendationForDateWithOptions(ctx context.Context, 
 	}
 	defer unlock()
 	normalizedPhase := normalizeAStockRecommendationPhase(phase)
-	tradingDay, err := w.loadAStockTradingDayStatus(ctx, strategyDate)
+	calendarCtx := ctx
+	if confirm {
+		var cancel context.CancelFunc
+		calendarCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
+	tradingDay, err := w.loadAStockTradingDayStatus(calendarCtx, strategyDate)
 	if err != nil {
 		return fmt.Errorf("a-stock trading calendar unavailable for %s: %w", strategyDate, err)
+	}
+	if confirm && tradingDay.Date != strategyDate {
+		return fmt.Errorf("a-stock trading calendar date mismatch for %s", strategyDate)
 	}
 	if !tradingDay.IsTradingDay {
 		message := strings.TrimSpace(tradingDay.Message)
@@ -1916,6 +2016,15 @@ func (w *Worker) runAStockRecommendationForDateWithOptions(ctx context.Context, 
 	start, end, label, err := aStockRecommendationWindow(strategyDate, period, normalizedPhase)
 	if err != nil {
 		return err
+	}
+	if opts.RequireLocked {
+		locked, err := w.loadAStockRecommendationSelections(ctx, strategyDate, period)
+		if err != nil {
+			return err
+		}
+		if !locked.Found || len(locked.Items) == 0 || locked.StrategyDate != strategyDate || locked.Period != period {
+			return jobSkippedError{message: "a-stock morning refresh skipped: no locked selections for " + strategyDate}
+		}
 	}
 	crawlSummary := aStockRecommendationCrawlSummary{}
 	if normalizeAStockRecommendationPeriod(period) != "evening" {
@@ -1930,6 +2039,10 @@ func (w *Worker) runAStockRecommendationForDateWithOptions(ctx context.Context, 
 				return err
 			}
 		}
+	}
+	// The portal performs its own point-in-time content read. A second,
+	// unused /articles fetch must not delay confirmation or block it on error.
+	if !confirm && normalizeAStockRecommendationPeriod(period) != "evening" {
 		resp, err := w.client.R().
 			SetContext(ctx).
 			SetQueryParam("page", "1").
@@ -1954,7 +2067,16 @@ func (w *Worker) runAStockRecommendationForDateWithOptions(ctx context.Context, 
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if confirm && (generateResult.StrategyDate != strategyDate || generateResult.Period != period || generateResult.Phase != normalizedPhase) {
+		return fmt.Errorf("a-stock confirmation returned a mismatched date, period or phase")
+	}
 	w.recordAStockRecommendationGenerateResult(ctx, strategyDate, period, normalizedPhase, label, crawlSummary, generateResult, generationStarted, generationFinished)
+	if confirm && strings.TrimSpace(generateResult.LoadMessage) != "" {
+		return fmt.Errorf("a-stock confirmation failed: %s", generateResult.LoadMessage)
+	}
 	if opts.RecordPopupReady {
 		w.recordAStockPopupReadyResult(ctx, strategyDate, period, normalizedPhase, generateResult, generationFinished)
 	}
@@ -2076,12 +2198,14 @@ func (w *Worker) recordAStockRecommendationGenerateResult(ctx context.Context, s
 		nonEmpty(result.BacktestStatus, "unknown"),
 		formatAStockRecommendationNewsSourceStatus(crawlSummary),
 	)
+	status := "success"
 	if loadMessage := strings.TrimSpace(result.LoadMessage); loadMessage != "" {
 		message += " load_message=" + loadMessage
+		status = "failed"
 	}
 	finished := finishedAt
 	taskName := fmt.Sprintf("a-stock-recommendation-generate:%s:%s", normalizeAStockRecommendationPeriod(period), normalizeAStockRecommendationPhase(phase))
-	if err := w.recordTaskRun(ctx, taskName, "success", message, startedAt, &finished); err != nil {
+	if err := w.recordTaskRun(ctx, taskName, status, message, startedAt, &finished); err != nil {
 		log.Warn().Err(err).Str("task", taskName).Msg("record a-stock recommendation generate task run failed")
 	}
 }
@@ -2148,7 +2272,11 @@ func (w *Worker) generateAStockRecommendationSnapshotWithModeFundFlowAndShadowRe
 	var envelope struct {
 		Data aStockRecommendationGenerateResult `json:"data"`
 	}
-	req := w.crawlClient.R().
+	client := w.crawlClient
+	if skipShadow && period == "morning" && phase == "preopen" {
+		client = w.aStockMorningClient
+	}
+	req := client.R().
 		SetContext(ctx).
 		SetResult(&envelope).
 		SetQueryParam("date", normalizeAStockRecommendationDate(strategyDate)).

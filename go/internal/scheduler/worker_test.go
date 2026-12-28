@@ -325,6 +325,10 @@ func TestRunAStockMorningFinalRetriesWhenRecommendationTaskRunning(t *testing.T)
 	}))
 	defer crawler.Close()
 	content := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/a-stock/recommendation-selections" {
+			_, _ = w.Write([]byte(`{"data":{"found":true,"strategy_date":"2026-06-16","period":"morning","items":[{"code":"600000"}]}}`))
+			return
+		}
 		if r.URL.Path != "/api/v1/articles" {
 			t.Fatalf("unexpected content request: %s", r.URL.String())
 		}
@@ -336,7 +340,7 @@ func TestRunAStockMorningFinalRetriesWhenRecommendationTaskRunning(t *testing.T)
 		if r.Method != http.MethodPost || r.URL.Path != "/internal/a-stock/recommendations/generate" {
 			t.Fatalf("unexpected gateway request: %s %s", r.Method, r.URL.String())
 		}
-		if r.URL.Query().Get("refresh_mode") != "preserve_locked" {
+		if r.URL.Query().Get("refresh_mode") != "preserve_locked" || r.URL.Query().Get("skip_shadow") != "1" {
 			t.Fatalf("expected final generation to preserve locked recommendations, got %s", r.URL.RawQuery)
 		}
 		generated++
@@ -735,7 +739,7 @@ func TestSchedulerJobsAPIListsAndRunsJob(t *testing.T) {
 	if aStockEveningJob.JavaQuartzName != "AStockEveningRecommendation" || aStockEveningJob.Cron != "0 30 18 * * ?" || aStockEveningJob.NextRunAt == nil {
 		t.Fatalf("expected A股 evening recommendation cron metadata, got %+v", aStockEveningJob)
 	}
-	if aStockExactSnapshotBackfillJob.Cron != "0 29 2 * * ?; 0 29 9 * * ?; 0 59 12 * * ?; 0 35 15 * * ?" || aStockExactSnapshotBackfillJob.NextRunAt == nil {
+	if aStockExactSnapshotBackfillJob.Cron != "0 29 2 * * ?; 0 59 12 * * ?; 0 35 15 * * ?" || aStockExactSnapshotBackfillJob.NextRunAt == nil {
 		t.Fatalf("expected A股 exact snapshot backfill cron metadata, got %+v", aStockExactSnapshotBackfillJob)
 	}
 	if hotspotSwitchingSnapshotJob.Cron != "0 * * * * ?" || hotspotSwitchingSnapshotJob.IntervalSec != 60 || !hotspotSwitchingSnapshotJob.Enabled {
@@ -1978,11 +1982,8 @@ func TestRunAStockRecommendationRecordsGenerateAndPopupReady(t *testing.T) {
 	}))
 	defer crawler.Close()
 	content := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/articles" {
-			t.Fatalf("unexpected content request: %s", r.URL.String())
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"code": http.StatusOK, "message": "ok", "data": model.ItemListResult{}})
+		t.Errorf("confirmation should not block on a redundant warmup: %s", r.URL.String())
+		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer content.Close()
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2735,6 +2736,8 @@ func TestRunAStockAuctionCrawlForcesLatestRefresh(t *testing.T) {
 				TradeDate:     "2026-06-18",
 				Code:          "002230",
 				Name:          "科大讯飞",
+				AuctionPrice:  41.2,
+				FetchedAt:     time.Date(2026, 6, 18, 9, 25, 12, 0, aStockLocation()),
 				AuctionVolume: 123400,
 				AuctionAmount: 5084080,
 				Source:        "eastmoney_clist",

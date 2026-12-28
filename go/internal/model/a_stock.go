@@ -20,6 +20,7 @@ type AStockAuctionAmount struct {
 type AStockAuctionFilter struct {
 	Date        string `json:"date"`
 	CaptureSlot string `json:"capture_slot"`
+	ItemsOnly   bool   `json:"items_only,omitempty"`
 	Keyword     string `json:"keyword"`
 	Page        int    `json:"page"`
 	PageSize    int    `json:"page_size"`

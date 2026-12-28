@@ -74,8 +74,9 @@ EASTMONEY_SNAPSHOT_DEADLINE_SEC = 25
 EASTMONEY_SNAPSHOT_REQUEST_TIMEOUT_SEC = 8
 EASTMONEY_SNAPSHOT_REQUEST_ATTEMPTS = 2
 TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q="
-TENCENT_QUOTE_BATCH_SIZE = 50
-TENCENT_SNAPSHOT_DEADLINE_SEC = 75
+TENCENT_QUOTE_BATCH_SIZE = 150
+TENCENT_QUOTE_WORKERS = 4
+TENCENT_SNAPSHOT_DEADLINE_SEC = 45
 TENCENT_QUOTE_REQUEST_TIMEOUT_SEC = 5
 TENCENT_AUCTION_FALLBACK_START = dt.time(9, 15)
 TENCENT_AUCTION_FALLBACK_END = dt.time(9, 31, 30)
@@ -888,7 +889,9 @@ def tencent_quote_symbol(code: str) -> str:
     return prefix + normalized
 
 
-def parse_tencent_quote_response(payload: bytes, trade_date: str) -> list[dict[str, Any]]:
+def parse_tencent_quote_response(
+    payload: bytes, trade_date: str, *, confirm_auction: bool = False
+) -> list[dict[str, Any]]:
     text = payload.decode("gb18030", errors="replace")
     fetched_at = utc_now_iso()
     items: list[dict[str, Any]] = []
@@ -897,6 +900,13 @@ def parse_tencent_quote_response(payload: bytes, trade_date: str) -> list[dict[s
         fields = quote.split("~")
         if len(fields) <= 35:
             continue
+        if confirm_auction:
+            # A recent HTTP response may still carry yesterday's closing print.
+            stamp = fields[30].strip()
+            if not re.fullmatch(r"[0-9]{14}", stamp) or stamp[:8] != trade_date.replace("-", ""):
+                continue
+            if not re.fullmatch(r"09(?:2[56][0-5][0-9]|2700)", stamp[8:]):
+                continue
         code = normalize_sh_sz_code(fields[2])
         name = text_value(fields[1])
         if not code or code in seen_codes or not has_resolved_stock_name(code, name):
@@ -969,19 +979,34 @@ def fetch_tencent_snapshot(code_names: list[dict[str, str]], trade_date: str, li
     items: list[dict[str, Any]] = []
     errors: list[str] = []
     headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"}
-    for offset in range(0, len(symbols), TENCENT_QUOTE_BATCH_SIZE):
+    current = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).time()
+    confirm = dt.time(9, 25) <= current <= dt.time(9, 27)
+
+    def read_batch(offset: int) -> tuple[list[dict[str, Any]], str]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise RuntimeError(f"Tencent auction fallback deadline exceeded after {len(items)} rows")
+            return [], "deadline exceeded"
         batch = symbols[offset : offset + TENCENT_QUOTE_BATCH_SIZE]
         request = urllib.request.Request(TENCENT_QUOTE_URL + ",".join(batch), headers=headers)
         try:
-            timeout = max(0.5, min(float(TENCENT_QUOTE_REQUEST_TIMEOUT_SEC), remaining))
+            timeout = min(float(TENCENT_QUOTE_REQUEST_TIMEOUT_SEC), remaining)
             with urllib.request.urlopen(request, timeout=timeout) as response:
-                batch_items = parse_tencent_quote_response(response.read(), trade_date)
-            items.extend(batch_items)
-        except Exception as exc:  # pragma: no cover - external service variability
-            errors.append(f"batch {offset // TENCENT_QUOTE_BATCH_SIZE + 1}: {exc}")
+                rows = parse_tencent_quote_response(response.read(), trade_date, confirm_auction=confirm)
+            requested = {symbol[2:] for symbol in batch}
+            return [row for row in rows if row["code"] in requested], ""
+        except Exception as exc:
+            return [], f"batch {offset // TENCENT_QUOTE_BATCH_SIZE + 1}: {type(exc).__name__}"
+
+    # One shared deadline, bounded fan-out and stable source order. A partial
+    # timeout must not be published as a complete market.
+    offsets = range(0, len(symbols), TENCENT_QUOTE_BATCH_SIZE)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=TENCENT_QUOTE_WORKERS) as pool:
+        for rows, error in pool.map(read_batch, offsets):
+            if error:
+                errors.append(error)
+            items.extend(rows)
+    if time.monotonic() >= deadline:
+        raise RuntimeError(f"Tencent auction fallback deadline exceeded after {len(items)} rows")
     minimum = max(1, math.ceil(len(symbols) * 0.8))
     if len(items) < minimum:
         detail = "; ".join(errors[:3])
@@ -2695,6 +2720,8 @@ def fetch_symbol_holdings_for_period(ak: Any, period: str, code: str) -> tuple[l
 
 def dividend_event_row_item(row: Any, code: str, start: str, end: str) -> dict[str, Any] | None:
     data = row.to_dict() if hasattr(row, "to_dict") else dict(row)
+    if not any(k in data for k in ("除权日", "除权除息日", "ex_date", "除权除息日期", "派息日", "dividend_date", "派息日期")):
+        raise ValueError("missing dividend event date columns")
     ex_date = normalize_optional_date(
         data.get("除权日")
         or data.get("除权除息日")
@@ -2728,16 +2755,18 @@ def dividend_event_row_item(row: Any, code: str, start: str, end: str) -> dict[s
 def fetch_dividend_events_for_symbol(ak: Any, code: str, start: str, end: str) -> tuple[list[dict[str, Any]], str]:
     try:
         frame = ak.stock_dividend_cninfo(symbol=code)
-    except Exception as exc:  # pragma: no cover - external service variability
-        return [], f"stock_dividend_cninfo {code}: {exc}"
-    items: list[dict[str, Any]] = []
-    if frame is None:
+        if frame is None:
+            raise ValueError("missing dividend response")
+        items: list[dict[str, Any]] = []
+        for _, row in frame.iterrows():
+            item = dividend_event_row_item(row, code, start, end)
+            if item:
+                items.append(item)
         return items, ""
-    for _, row in frame.iterrows():
-        item = dividend_event_row_item(row, code, start, end)
-        if item:
-            items.append(item)
-    return items, ""
+    except Exception as exc:
+        # Discard partial rows for this symbol. Do not echo upstream URLs or
+        # arbitrary exception text into the legacy semicolon-delimited protocol.
+        return [], f"stock_dividend_cninfo {code}: {type(exc).__name__}"
 
 
 class AuctionService:
@@ -2745,6 +2774,10 @@ class AuctionService:
         self.cache_dir = cache_dir
         self.workers = max(1, workers)
         self.default_limit = max(0, default_limit)
+        # Share a bounded pool across concurrent requests to the same service.
+        self._dividend_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(4, self.workers), thread_name_prefix="dividend"
+        )
 
     def health(self) -> dict[str, Any]:
         try:
@@ -2917,11 +2950,15 @@ class AuctionService:
                         warning += "; used Tencent quote fallback during the opening auction window"
                     except Exception as tencent_exc:
                         warning += f"; Tencent auction fallback failed: {tencent_exc}"
-            code_names = [
-                {"code": text_value(item.get("code")).zfill(6), "name": text_value(item.get("name"))}
-                for item in items
-                if item.get("code") and item.get("name")
-            ]
+            # A partial fallback must not shrink the next request's universe.
+            if not warning:
+                code_names = [
+                    {"code": text_value(item.get("code")).zfill(6), "name": text_value(item.get("name"))}
+                    for item in items
+                    if item.get("code") and item.get("name")
+                ]
+            elif not items:
+                code_names = []
         if code_name_warning:
             warning = ((warning + "; ") if warning else "") + f"code name universe fallback failed: {code_name_warning}"
         items = normalize_auction_snapshot_units(items)
@@ -3305,14 +3342,25 @@ class AuctionService:
         ak = load_akshare()
         items: list[dict[str, Any]] = []
         warnings: list[str] = []
-        for code in codes:
-            code_items, warning = fetch_dividend_events_for_symbol(ak, code, start, end)
-            items.extend(code_items)
+        checked_codes: list[str] = []
+        failed_codes: list[str] = []
+
+        def lookup(code: str) -> tuple[list[dict[str, Any]], str]:
+            return fetch_dividend_events_for_symbol(ak, code, start, end)
+
+        # Executor.map yields in request order, including empty successful lookups.
+        for code, (code_items, warning) in zip(codes, self._dividend_pool.map(lookup, codes)):
             if warning:
+                failed_codes.append(code)
                 warnings.append(warning)
+            else:
+                checked_codes.append(code)
+                items.extend(code_items)
         payload: dict[str, Any] = {
             "items": items,
             "count": len(items),
+            "checked_codes": checked_codes,
+            "failed_codes": failed_codes,
             "date": date,
             "start": start,
             "end": end,

@@ -1,7 +1,9 @@
 package portal
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -150,6 +152,26 @@ func TestAStockRobustNewsVisibleHotspots(t *testing.T) {
 	}
 	if len(original[0].MatchedItems) != 2 || original[0].MatchedItems[0].Title != "晚间补录甲公司" {
 		t.Fatal("display topics mutated")
+	}
+}
+
+func TestAStockRobustNewsContext(t *testing.T) {
+	work, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	content := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+			t.Error("in-flight news request ignored cancellation")
+		}
+	}))
+	defer content.Close()
+	srv := NewServer(config.Config{ContentURL: content.URL, HTTPTimeout: 5 * time.Second})
+	start := time.Date(2026, 8, 10, 15, 0, 0, 0, aStockLocation())
+	screen, err := srv.loadAStockRobustNewsWithContext(work, start, start.Add(20*time.Hour))
+	if !errors.Is(err, context.Canceled) || len(screen.articles) != 0 {
+		t.Fatalf("canceled screen returned news or the wrong error: %v", err)
 	}
 }
 

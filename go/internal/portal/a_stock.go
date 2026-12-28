@@ -82,6 +82,9 @@ type aStockContext struct {
 	CandidateAuditScored         []aStockRecommendation
 	CandidateAuditExits          map[string]aStockCandidateAuditExit
 	robustAuction                map[string]model.AStockAuctionAmount
+	robustAuditHotspots          map[string][]string
+	robustTopicRecovery          map[string]string
+	robustIsolated               map[string]bool
 }
 
 type aStockCandidateAuditExit struct {
@@ -287,13 +290,15 @@ type aStockDividendEvent struct {
 }
 
 type aStockDividendEventResult struct {
-	Items     []aStockDividendEvent `json:"items"`
-	Count     int                   `json:"count"`
-	Date      string                `json:"date"`
-	Start     string                `json:"start"`
-	End       string                `json:"end"`
-	Warning   string                `json:"warning"`
-	FetchedAt string                `json:"fetched_at"`
+	CheckedCodes []string              `json:"checked_codes"`
+	FailedCodes  []string              `json:"failed_codes"`
+	Items        []aStockDividendEvent `json:"items"`
+	Count        int                   `json:"count"`
+	Date         string                `json:"date"`
+	Start        string                `json:"start"`
+	End          string                `json:"end"`
+	Warning      string                `json:"warning"`
+	FetchedAt    string                `json:"fetched_at"`
 }
 
 type aStockHotspotSectorGate struct {
@@ -323,6 +328,8 @@ type aStockTradingDayStatus struct {
 }
 
 type aStockRequestCache struct {
+	request                   context.Context
+	morningSignal             bool
 	tradingDay                map[string]aStockTradingDayCacheEntry
 	recentCodes               map[string]map[string]struct{}
 	latestRecommendationDates map[string]map[string]string
@@ -2098,7 +2105,15 @@ func writeAStockOverviewSummaryItem(b *strings.Builder, label string, value stri
 
 func writeAStockOverviewPeriodCells(b *strings.Builder, ctx aStockContext) {
 	writeAStockOverviewCell(b, "推荐窗口", ctx.PeriodLabel, ` class="astock-overview-period"`)
-	writeAStockOverviewCell(b, "推荐生成窗口", nonEmpty(ctx.RecommendationWindowLabel, ctx.WindowLabel), ` class="astock-overview-window"`)
+	window := nonEmpty(ctx.RecommendationWindowLabel, ctx.WindowLabel)
+	if aStockRobustActive(ctx.Date, ctx.Period) {
+		signal, _ := aStockRobustClock(ctx.Period)
+		window = signal + " 行情确认"
+		if ctx.Period == "morning" {
+			window = signal + " 竞价选股"
+		}
+	}
+	writeAStockOverviewCell(b, "推荐生成窗口", window, ` class="astock-overview-window"`)
 	writeAStockOverviewCell(b, "新闻统计窗口", ctx.WindowLabel, ` class="astock-overview-window"`)
 	writeAStockOverviewNewsCountCell(b, ctx)
 	writeAStockOverviewCell(b, "候选热点数", fmt.Sprintf("%d", len(ctx.Hotspots)), ` class="astock-overview-metric"`)
@@ -3924,7 +3939,10 @@ func (s *Server) handleAStockRecommendationGenerate(w http.ResponseWriter, r *ht
 	if dryRun {
 		ctx = s.loadAStockSimulationContext(strategyDate, period.Key, 1, ignoreRecent, ignoreLimitUp, ignoreFundFlow, filterTodayMarket, phase, newAStockRequestCache())
 	} else {
-		ctx = s.loadAStockContextWithRecommendationPhasePersistenceMode(strategyDate, period.Key, 1, ignoreRecent, ignoreLimitUp, ignoreFundFlow, filterTodayMarket, true, phase, newAStockRequestCache(), true, true, refreshMode)
+		cache := newAStockRequestCache()
+		cache.request = r.Context()
+		morningPool := aStockRobustActive(strategyDate, period.Key) && period.Key == "morning" && phase == aStockRecommendationPhasePreopen
+		ctx = s.loadAStockContextWithRecommendationPhasePersistenceMode(strategyDate, period.Key, 1, ignoreRecent, ignoreLimitUp, ignoreFundFlow, filterTodayMarket, true, phase, cache, true, true, refreshMode)
 		if aStockRobustActive(ctx.Date, ctx.Period) && ctx.LoadMessage != "" && strings.HasPrefix(ctx.EmptyReason, aStockRobustLabel) &&
 			isAStockOfficialSelectionContextForDate(ctx.Date, ignoreRecent, ignoreLimitUp, ignoreFundFlow, filterTodayMarket) {
 			// Show a failed data check as a withheld window, never as a stale pick.
@@ -3935,10 +3953,17 @@ func (s *Server) handleAStockRecommendationGenerate(w http.ResponseWriter, r *ht
 				s.clearAStockPageCaches(ctx.Date)
 			}
 		}
-		if err := s.saveAStockRecommendationCandidateAudit(ctx, phase); err != nil && ctx.LoadMessage == "" {
-			ctx.LoadMessage = "候选审计保存失败：" + err.Error()
+		// Only the 09:27 publisher owns the preopen audit. An early warmup,
+		// a failed retry or a later price refresh may not replace that pool.
+		refreshOnly := aStockRobustActive(ctx.Date, ctx.Period) && refreshMode == aStockRecommendationPreserveLocked && len(ctx.CandidateAuditCandidates) == 0
+		// At 09:32 a non-empty locked list can still annotate a separate
+		// final audit, leaving the 09:27 source immutable.
+		if !morningPool && (!refreshOnly || ctx.Period == "morning" && len(ctx.Recommendations) > 0) {
+			if err := s.saveAStockRecommendationCandidateAudit(ctx, phase); err != nil && ctx.LoadMessage == "" {
+				ctx.LoadMessage = "候选审计保存失败：" + err.Error()
+			}
 		}
-		if !skipShadow {
+		if !skipShadow && !morningPool {
 			_ = s.saveAStockT1ShadowRecommendationSnapshot(ctx)
 			_ = s.saveAStockAuctionStrengthShadowRecommendationSnapshot(ctx)
 			_ = s.saveAStock0831SectorOptimizationShadowRecommendationSnapshot(ctx)
@@ -4628,14 +4653,69 @@ func (s *Server) loadAStockContextWithRecommendationPhasePersistenceModeEntryTim
 	phase := normalizeAStockRecommendationPhase(recommendationPhase)
 	strategyDate = normalizeAStockStrategyDate(strategyDate)
 	ctx := newAStockBaseContext(strategyDate, period.Key, newsPage, ignoreRecent, ignoreLimitUp, ignoreFundFlow, filterTodayMarket, phase)
-	settings := aStockAlgorithmSettingsForRecommendationPeriod(period.Key, s.loadAStockAlgorithmSettingsWithCache(cache))
 	robust := aStockRobustActive(strategyDate, period.Key)
+	morning := robust && period.Key == "morning" && persist && forceRecommendationRefresh && strategyDate == aStockTodayDate()
+	liveMorning := morning && aStockRobustWindow(strategyDate, period.Key, started)
+	if morning && (phase == aStockRecommendationPhasePreopen || liveMorning) {
+		if cache == nil {
+			cache = newAStockRequestCache()
+		}
+		if liveMorning {
+			if refreshMode == aStockRecommendationRebuild {
+				phase = aStockRecommendationPhasePreopen
+				cache.morningSignal = true
+			}
+		} else if started.In(aStockLocation()).Format("15:04") >= "09:30" {
+			aStockRobustEmpty(&ctx, "已过 09:30，早盘不补发")
+			return ctx
+		}
+		budget := aStockMorningBudget(started, 9, 24, 25)
+		if liveMorning {
+			budget = aStockMorningBudget(started, 9, 29, 25)
+		}
+		if budget <= 0 {
+			aStockRobustEmpty(&ctx, "早盘预留时间不足，不再启动选股")
+			return ctx
+		}
+		var cancel context.CancelFunc
+		cache.request, cancel = context.WithTimeout(cache.work(), budget)
+		defer cancel()
+	}
+	settings := aStockAlgorithmSettingsForRecommendationPeriod(period.Key, s.loadAStockAlgorithmSettingsWithCache(cache))
 	if !robust {
 		ctx.SourceRuns = s.loadAStockSourceRunsWithCache(cache)
 	}
-	if period.Key != "evening" {
+	if morning && cache != nil && cache.morningSignal {
+		if err := s.loadAStockMorningInputs(&ctx, cache); err != nil {
+			aStockRobustEmpty(&ctx, err.Error())
+			ctx.LoadMessage = ctx.EmptyReason
+			return ctx
+		}
+		newsSettings, _ := astocknews.LoadSettings("")
+		ctx.NewsArticles = ctx.Articles
+		ctx.NewsTotal = len(ctx.Articles)
+		ctx.Articles = astocknews.FilterRecommendationItems(ctx.Articles, newsSettings)
+		ctx.RecommendationNewsTotal = len(ctx.Articles)
+		ctx.Hotspots = buildAStockHotspotsWithSettings(ctx.Articles, s.loadAStockAlgorithmSettingsWithCache(cache))
+		if len(ctx.Hotspots) == 0 {
+			aStockRobustEmpty(&ctx, "09:27 前没有可核实的候选热点")
+			ctx.LoadMessage = ctx.EmptyReason
+			return ctx
+		}
+	} else if period.Key != "evening" {
 		if err := s.populateAStockContextArticleStatsWithCache(&ctx, newsPage, cache); err != nil {
 			ctx.LoadMessage = err.Error()
+			return ctx
+		}
+	}
+	if morning && phase == aStockRecommendationPhasePreopen && len(ctx.Hotspots) > 0 {
+		if err := s.primeAStockMorningSectors(strategyDate, ctx.Hotspots, cache); err != nil {
+			if liveMorning {
+				aStockRobustEmpty(&ctx, "早盘板块读取超时")
+				ctx.LoadMessage = ctx.EmptyReason
+			} else {
+				ctx.LoadMessage = "板块预热超时"
+			}
 			return ctx
 		}
 	}
@@ -4766,14 +4846,18 @@ func (s *Server) loadAStockContextWithRecommendationPhasePersistenceModeEntryTim
 	negativeFilterStatus := ""
 	if len(ctx.Hotspots) > 0 {
 		if robust && period.Key == "morning" && aStockRobustWindow(ctx.Date, ctx.Period, started) {
-			cutoff, _ := time.ParseInLocation("2006-01-02 15:04", ctx.Date+" 09:27", aStockLocation())
-			captured, err := s.aStockRobustAuction(cutoff)
-			if err != nil {
-				aStockRobustEmpty(&ctx, err.Error())
-				ctx.LoadMessage = ctx.EmptyReason
-				return ctx
+			captured := ctx.robustAuction
+			if len(captured) == 0 {
+				cutoff, _ := time.ParseInLocation("2006-01-02 15:04", ctx.Date+" 09:27", aStockLocation())
+				var err error
+				captured, err = s.aStockRobustAuctionWithContext(cache.work(), cutoff)
+				if err != nil {
+					aStockRobustEmpty(&ctx, err.Error())
+					ctx.LoadMessage = ctx.EmptyReason
+					return ctx
+				}
+				ctx.robustAuction = captured
 			}
-			ctx.robustAuction = captured
 			auction := model.AStockAuctionListResult{Date: ctx.Date, CaptureSlot: "0925"}
 			for _, it := range captured {
 				auction.Items = append(auction.Items, it)
@@ -4801,9 +4885,8 @@ func (s *Server) loadAStockContextWithRecommendationPhasePersistenceModeEntryTim
 		ctx.CandidateAuditPhase = phase
 		ctx.CandidateAuditRawCount = len(marketCandidates)
 		ctx.CandidateAuditCandidates = append([]aStockMarketCandidate(nil), candidates...)
-		// Score the complete (already-valid) candidate pool for audit purposes.
-		// The recommendation list below still honours the configured display and
-		// replacement limits; this additional slice is never used to pick stocks.
+		// Score the full valid pool before strategy-specific filters.
+		// The robust selector uses it directly or via the frozen audit.
 		auditScored := buildAStockSnapshotRecommendationsWithPhaseAndLimitAndSectorGateWithSettings(strategyDate, period.Key, phase, ctx.Articles, candidates, len(candidates), len(candidates), sectorGate, settings)
 		ctx.CandidateAuditScored = append([]aStockRecommendation(nil), auditScored...)
 		if filtered, _ := filterAStockNegativeNoEvidenceRecommendations(auditScored, make(map[string]struct{})); len(filtered) != len(auditScored) {
@@ -4816,7 +4899,8 @@ func (s *Server) loadAStockContextWithRecommendationPhasePersistenceModeEntryTim
 				return s.runAStockRobust(ctx, cache, persist, forceRecommendationRefresh, false)
 			}
 			if period.Key == "morning" && persist && ctx.Date == aStockTodayDate() && started.In(aStockLocation()).Format("15:04") < "09:27" {
-				s.warmAStockRobust(ctx)
+				s.robustMorning.remember(ctx.Date, cache)
+				s.warmAStockRobust(cache.work(), ctx)
 			}
 			ctx.BacktestStatus = aStockRobustWaiting(period.Key)
 			ctx.EmptyReason = ctx.BacktestStatus
@@ -5594,6 +5678,9 @@ func aStockRecommendationLatestDateCacheKey(strategyDate string, period string, 
 }
 
 func (s *Server) saveAStockRecommendationSelections(ctx aStockContext) error {
+	return s.saveAStockRecommendationSelectionsWithContext(context.Background(), ctx)
+}
+func (s *Server) saveAStockRecommendationSelectionsWithContext(work context.Context, ctx aStockContext) error {
 	if strings.TrimSpace(s.cfg.ContentURL) == "" {
 		return nil
 	}
@@ -5603,7 +5690,7 @@ func (s *Server) saveAStockRecommendationSelections(ctx aStockContext) error {
 		Period:       ctx.Period,
 		Items:        aStockRecommendationsToSelectionItems(recommendations, ctx.Date, ctx.Period),
 	}
-	resp, err := s.client.R().
+	resp, err := s.client.R().SetContext(work).
 		SetBody(selectionSet).
 		Post(strings.TrimRight(s.cfg.ContentURL, "/") + "/api/v1/internal/a-stock/recommendation-selections")
 	if err != nil {
@@ -5616,6 +5703,9 @@ func (s *Server) saveAStockRecommendationSelections(ctx aStockContext) error {
 }
 
 func (s *Server) saveAStockRecommendationSnapshot(ctx aStockContext) error {
+	return s.saveAStockRecommendationSnapshotWithContext(context.Background(), ctx)
+}
+func (s *Server) saveAStockRecommendationSnapshotWithContext(work context.Context, ctx aStockContext) error {
 	if strings.TrimSpace(s.cfg.ContentURL) == "" {
 		return nil
 	}
@@ -5623,7 +5713,7 @@ func (s *Server) saveAStockRecommendationSnapshot(ctx aStockContext) error {
 	if err != nil {
 		return err
 	}
-	resp, err := s.client.R().
+	resp, err := s.client.R().SetContext(work).
 		SetBody(snapshot).
 		Post(strings.TrimRight(s.cfg.ContentURL, "/") + "/api/v1/internal/a-stock/recommendations")
 	if err != nil {
@@ -5639,6 +5729,9 @@ func (s *Server) saveAStockRecommendationSnapshot(ctx aStockContext) error {
 // official generation traces. Manual refreshes and simulation deliberately do
 // not create audit history.
 func (s *Server) saveAStockRecommendationCandidateAudit(ctx aStockContext, phase string) error {
+	return s.saveAStockRecommendationCandidateAuditWithContext(context.Background(), ctx, phase)
+}
+func (s *Server) saveAStockRecommendationCandidateAuditWithContext(work context.Context, ctx aStockContext, phase string) error {
 	if strings.TrimSpace(s.cfg.ContentURL) == "" {
 		return nil
 	}
@@ -5650,7 +5743,7 @@ func (s *Server) saveAStockRecommendationCandidateAudit(ctx aStockContext, phase
 			Phase:        aStockRecommendationPhasePreopen,
 		})
 		if found && len(prior.Items) > 0 {
-			return s.postAStockRecommendationCandidateAuditRun(aStockRecommendationCandidateAuditRunFromPrior(ctx, phase, prior))
+			return s.postAStockRecommendationCandidateAuditRun(work, aStockRecommendationCandidateAuditRunFromPrior(ctx, phase, prior))
 		}
 	}
 	selected := make(map[string]aStockRecommendation, len(ctx.Recommendations))
@@ -5753,11 +5846,11 @@ func (s *Server) saveAStockRecommendationCandidateAudit(ctx aStockContext, phase
 		ExitCounts:          exitCounts,
 		Items:               items,
 	}
-	return s.postAStockRecommendationCandidateAuditRun(run)
+	return s.postAStockRecommendationCandidateAuditRun(work, run)
 }
 
-func (s *Server) postAStockRecommendationCandidateAuditRun(run model.AStockRecommendationCandidateAuditRun) error {
-	resp, err := s.client.R().SetBody(run).Post(strings.TrimRight(s.cfg.ContentURL, "/") + "/api/v1/internal/a-stock/recommendation-candidate-audits")
+func (s *Server) postAStockRecommendationCandidateAuditRun(work context.Context, run model.AStockRecommendationCandidateAuditRun) error {
+	resp, err := s.client.R().SetContext(work).SetBody(run).Post(strings.TrimRight(s.cfg.ContentURL, "/") + "/api/v1/internal/a-stock/recommendation-candidate-audits")
 	if err != nil {
 		return err
 	}
@@ -8687,7 +8780,7 @@ func (s *Server) loadAStockStockFundFlowTrendWithCache(endDate string, code stri
 	query.Set("indicator", "今日")
 	query.Set("days", fmt.Sprint(days))
 	result := model.AStockStockFundFlowTrendResult{}
-	err := s.getJSON(s.cfg.ContentURL+"/api/v1/a-stock/stock-fund-flow-trend?"+query.Encode(), &result)
+	err := s.getJSONWithContext(cache.work(), s.cfg.ContentURL+"/api/v1/a-stock/stock-fund-flow-trend?"+query.Encode(), &result)
 	if cache != nil {
 		cache.stockFundFlowTrends[cacheKey] = aStockStockFundFlowTrendCacheEntry{result: result, err: err}
 	}
@@ -8721,7 +8814,7 @@ func (s *Server) loadAStockStockFundFlowListWithCache(strategyDate string, indic
 	query.Set("page", "1")
 	query.Set("page_size", fmt.Sprint(pageSize))
 	result := model.AStockStockFundFlowListResult{}
-	err := s.getJSON(s.cfg.ContentURL+"/api/v1/a-stock/stock-fund-flows?"+query.Encode(), &result)
+	err := s.getJSONWithContext(cache.work(), s.cfg.ContentURL+"/api/v1/a-stock/stock-fund-flows?"+query.Encode(), &result)
 	if cache != nil {
 		cache.stockFundFlows[cacheKey] = aStockStockFundFlowListCacheEntry{result: result, err: err}
 	}
@@ -9078,7 +9171,7 @@ func (s *Server) loadAStockSectorFundFlowTrendWithCache(endDate string, alias aS
 	query.Set("indicator", "今日")
 	query.Set("days", fmt.Sprint(days))
 	result := model.AStockSectorFundFlowTrendResult{}
-	err := s.getJSON(s.cfg.ContentURL+"/api/v1/a-stock/sector-fund-flow-trend?"+query.Encode(), &result)
+	err := s.getJSONWithContext(cache.work(), s.cfg.ContentURL+"/api/v1/a-stock/sector-fund-flow-trend?"+query.Encode(), &result)
 	if cache != nil {
 		cache.sectorFundFlowTrends[cacheKey] = aStockSectorFundFlowTrendCacheEntry{result: result, err: err}
 	}
@@ -9518,11 +9611,19 @@ func (s *Server) loadAStockWindowArticlePages(timeField string, start time.Time,
 	if items, err, ok := s.loadCachedAStockArticlePages(cacheKey); ok {
 		return items, err
 	}
+	items, err := s.readAStockWindowArticlePages(context.Background(), timeField, start, end)
+	if err == nil {
+		s.storeCachedAStockArticlePages(cacheKey, aStockWindowCacheDate(start), items)
+	}
+	return items, err
+}
+
+func (s *Server) readAStockWindowArticlePages(work context.Context, timeField string, start, end time.Time) ([]model.Item, error) {
 	all := make([]model.Item, 0, aStockArticleFetchPageSize)
 	for page := 1; page <= aStockArticleFetchMaxPages; page++ {
 		result := model.ItemListResult{}
 		query := aStockWindowArticlesQuery(timeField, start, end, page, aStockArticleFetchPageSize)
-		if err := s.getJSON(s.cfg.ContentURL+query, &result); err != nil {
+		if err := s.getJSONWithContext(work, s.cfg.ContentURL+query, &result); err != nil {
 			return nil, err
 		}
 		if len(result.Items) == 0 {
@@ -9536,9 +9637,7 @@ func (s *Server) loadAStockWindowArticlePages(timeField string, start time.Time,
 			break
 		}
 	}
-	items := filterAStockNews(all)
-	s.storeCachedAStockArticlePages(cacheKey, aStockWindowCacheDate(start), items)
-	return items, nil
+	return filterAStockNews(all), nil
 }
 
 func aStockWindowArticlesQuery(timeField string, start time.Time, end time.Time, page int, pageSize int) string {
@@ -15823,8 +15922,8 @@ func (s *Server) loadAStockSectorConstituentEntryWithCache(alias aStockHotspotSe
 			return entry
 		}
 	}
-	items := s.loadAStockCachedSectorConstituents(sectorType, sectorName)
-	if len(items) == 0 {
+	items := s.loadAStockCachedSectorConstituentsWithContext(cache.work(), sectorType, sectorName)
+	if len(items) == 0 && (cache == nil || !cache.morningSignal) && cache.work().Err() == nil {
 		refreshed, _, err := s.refreshSectorFundFlowConstituents(model.AStockSectorFundFlowListResult{
 			SectorType: sectorType,
 			Indicator:  "今日",
@@ -15851,6 +15950,9 @@ func (s *Server) loadAStockCachedSectorConstituentCodes(sectorType string, secto
 }
 
 func (s *Server) loadAStockCachedSectorConstituents(sectorType string, sectorName string) []model.AStockSectorConstituent {
+	return s.loadAStockCachedSectorConstituentsWithContext(context.Background(), sectorType, sectorName)
+}
+func (s *Server) loadAStockCachedSectorConstituentsWithContext(work context.Context, sectorType string, sectorName string) []model.AStockSectorConstituent {
 	if strings.TrimSpace(s.cfg.ContentURL) == "" {
 		return nil
 	}
@@ -15859,7 +15961,7 @@ func (s *Server) loadAStockCachedSectorConstituents(sectorType string, sectorNam
 	query.Set("sector_name", strings.TrimSpace(sectorName))
 	query.Set("limit", fmt.Sprintf("%d", sectorFundFlowStockPageSize))
 	var result model.AStockSectorConstituentListResult
-	if err := s.getJSON(s.cfg.ContentURL+"/api/v1/a-stock/sector-constituents?"+query.Encode(), &result); err != nil {
+	if err := s.getJSONWithContext(work, s.cfg.ContentURL+"/api/v1/a-stock/sector-constituents?"+query.Encode(), &result); err != nil {
 		return nil
 	}
 	return result.Items
@@ -16362,6 +16464,9 @@ func isAStockExDividendMarkedName(name string) bool {
 }
 
 func (s *Server) loadAStockDividendEventsWithCache(strategyDate string, codes []string, cache *aStockRequestCache) (aStockDividendEventResult, error) {
+	return s.loadAStockDividendEventsWithContext(context.Background(), strategyDate, codes, cache)
+}
+func (s *Server) loadAStockDividendEventsWithContext(work context.Context, strategyDate string, codes []string, cache *aStockRequestCache) (aStockDividendEventResult, error) {
 	baseURL := strings.TrimRight(strings.TrimSpace(s.cfg.AStockAuctionURL), "/")
 	if baseURL == "" {
 		return aStockDividendEventResult{}, fmt.Errorf("a-stock auction url is empty")
@@ -16385,7 +16490,7 @@ func (s *Server) loadAStockDividendEventsWithCache(strategyDate string, codes []
 	query.Set("codes", strings.Join(normalizedCodes, ","))
 	query.Set("window_days", fmt.Sprint(windowDays))
 	result := aStockDividendEventResult{}
-	resp, err := s.client.R().SetResult(&result).Get(baseURL + "/api/a-stock/dividend-events?" + query.Encode())
+	resp, err := s.client.R().SetContext(work).SetResult(&result).Get(baseURL + "/api/a-stock/dividend-events?" + query.Encode())
 	if err == nil && !resp.IsSuccess() {
 		err = fmt.Errorf(resp.Status())
 	}
