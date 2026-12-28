@@ -131,10 +131,10 @@ class DividendEventTest(unittest.TestCase):
         self.assertEqual(result["items"], [])
         self.assertEqual(result["warning"], "stock_dividend_cninfo 000002: ValueError; stock_dividend_cninfo 000001: ValueError")
 
-    def test_window_requests_are_bounded_and_in_input_order(self):
+    def test_native_dividend_calls_are_serial_and_in_input_order(self):
         active = peak = 0
         lock = threading.Lock()
-        ready = threading.Event()
+        threads = set()
 
         class FakeAK:
             def stock_dividend_cninfo(self, symbol):
@@ -142,9 +142,7 @@ class DividendEventTest(unittest.TestCase):
                 with lock:
                     active += 1
                     peak = max(peak, active)
-                    if active >= 4:
-                        ready.set()
-                ready.wait(2)
+                    threads.add(threading.get_ident())
                 if symbol == "600001":
                     time.sleep(.03)
                 with lock:
@@ -153,7 +151,8 @@ class DividendEventTest(unittest.TestCase):
 
         codes = [f"60000{i}" for i in range(1, 9)]
         result = self.fetch(FakeAK(), codes)
-        self.assertEqual(peak, 4)
+        self.assertEqual(peak, 1)
+        self.assertEqual(len(threads), 1)
         self.assertEqual(result["checked_codes"], codes)
         self.assertEqual([r["code"] for r in result["items"]], codes)
         self.assertEqual(result["failed_codes"], [])

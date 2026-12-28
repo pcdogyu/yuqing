@@ -2774,9 +2774,11 @@ class AuctionService:
         self.cache_dir = cache_dir
         self.workers = max(1, workers)
         self.default_limit = max(0, default_limit)
-        # Share a bounded pool across concurrent requests to the same service.
+        # AKShare's CNInfo adapter uses a native JavaScript runtime. Concurrent
+        # initialization can abort the Windows process, even across HTTP requests.
+        # Keep this adapter on one worker, separate from the quote fetch pool.
         self._dividend_pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(4, self.workers), thread_name_prefix="dividend"
+            max_workers=1, thread_name_prefix="dividend"
         )
 
     def health(self) -> dict[str, Any]:
