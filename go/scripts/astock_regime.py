@@ -120,7 +120,7 @@ def rank(r, state, policy):
     return r["emotion"], r["evidence"], trend, r["auction"]
 
 
-def select(signals, options, policy, cooldown=90, *, history=None):
+def select(signals, options, policy, cooldown=90, *, history=None, approve=None):
     """Reserve in time order. Pass a shared history for consecutive walk-forward slices."""
     # One reservation history across both states, sessions and calendar months.
     last = {} if history is None else history
@@ -136,7 +136,7 @@ def select(signals, options, policy, cooldown=90, *, history=None):
                 if score is not None:
                     ranked.append((score, r))
         ranked.sort(key=lambda item: (item[0], -int(item[1]["code"])), reverse=True)
-        count, used = 0, Counter()
+        count, withheld, used = 0, 0, Counter()
         for _, r in ranked:
             code = r["code"]
             if r["day"] - last.get(code, r["prior"]) <= cooldown:
@@ -144,16 +144,24 @@ def select(signals, options, policy, cooldown=90, *, history=None):
             labels = r["boards"].split("|")
             if any(used[label] >= policy.sector_limit for label in labels):
                 continue
-            used.update(labels)
-            last[code] = r["day"]
-            picks.append(dict(r, state=state))
-            count += 1
-            if count == base.SESSIONS[session]:
+            if approve is not None and not approve(policy, r):
+                # A final risk check can cancel the slot without starting cooldown.
+                withheld += 1
+            else:
+                used.update(labels)
+                last[code] = r["day"]
+                picks.append(dict(r, state=state))
+                count += 1
+            if count + withheld == base.SESSIONS[session]:
                 break
         if not reason:
             reason = "selected" if count else ("cooldown" if ranked else "no_match")
+            if withheld and not count:
+                reason = "withheld"
         log.append(dict(rule=policy.name, date=day, session=session, state=state, reason=reason,
                         passed=len(ranked), selected=count, **signal))
+        if approve is not None:
+            log[-1]["withheld"] = withheld
     return picks, log
 
 
@@ -173,13 +181,19 @@ def account(rows, calendar, weight=.05):
         yield dict(date=day, nav=nav, change=pnl[day], drawdown=100 * (nav / peak - 1))
 
 
-def replay(windows, members, quotes, configs, cost=.20, cooldown=90):
+def replay(windows, members, quotes, configs, cost=.20, cooldown=90, *, allow=None, approve=None):
     signals, options = prepare(windows, members, quotes)
     dates = {day for day, _ in windows}
     calendar = sorted(dates | {rows[0]["exitdate"] for rows in windows.values()})
     metrics, trades, decisions, curve = [], [], [], []
     for policy in configs:
-        picks, log = select(signals, options, policy, cooldown)
+        universe_by_window = options
+        if allow is not None:
+            # Veto before ranking. Each policy still makes its own reservations.
+            universe_by_window = {
+                key: [r for r in rows if allow(policy, r)] for key, rows in options.items()
+            }
+        picks, log = select(signals, universe_by_window, policy, cooldown, approve=approve)
         decisions.extend(log)
         ledger = []
         for r in picks:
