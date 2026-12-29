@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -166,16 +167,17 @@ func (w *watch) flush() {
 		w.save()
 	}
 }
-func (w *watch) health() {
+func (w *watch) health(targets map[string]int) bool {
 	type check struct {
 		name string
 		err  error
 	}
-	ch := make(chan check, len(services))
-	for name, port := range services {
+	ok := true
+	ch := make(chan check, len(targets))
+	for name, port := range targets {
 		go func() { ch <- check{name, request(port, "/healthz", nil, nil)} }()
 	}
-	for range services {
+	for range targets {
 		x := <-ch
 		name := x.name
 		if x.err == nil {
@@ -185,6 +187,7 @@ func (w *watch) health() {
 			w.bad[name] = 0
 			continue
 		}
+		ok = false
 		w.bad[name]++
 		if w.bad[name] < 2 {
 			continue
@@ -197,7 +200,7 @@ func (w *watch) health() {
 		if n == 1 && w.bad[name] < 8 {
 			continue
 		}
-		port := services[name]
+		port := targets[name]
 		// No kills or takeover of a busy or occupied port. The launcher also
 		// verifies the process, date, port and executable digest independently.
 		if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second); err == nil {
@@ -214,6 +217,47 @@ func (w *watch) health() {
 			w.note("repair-failed-"+name, "调度恢复失败，请人工检查", true)
 		}
 	}
+	return ok
+}
+
+// The additional dependencies are only eligible during same-day cold start.
+func bootTargets() map[string]int {
+	targets := maps.Clone(services)
+	maps.Copy(targets, map[string]int{
+		"auth-service": 8081, "wechat-service": 8088, "crawler-service": 8083,
+		"analysis-service": 8084, "nlp-service": 8085, "release-service": 8099,
+	})
+	return targets
+}
+
+func (w *watch) bootWindow(now time.Time) bool {
+	return !now.Before(w.at("00:00:00")) && now.Before(w.at("13:45:00"))
+}
+
+func (w *watch) boot() bool {
+	targets := bootTargets()
+	deadline := time.Now().Add(4 * time.Minute)
+	w.note("start", "开机后检查服务和调度", false)
+	for time.Now().Before(deadline) && w.bootWindow(time.Now()) {
+		ready := w.health(targets)
+		w.flush()
+		if ready && request(80, "/healthz", nil, nil) == nil {
+			period := "afternoon"
+			if time.Now().Before(w.at("09:42:00")) {
+				period = "morning"
+			}
+			p := newWatch(w.day, period, "")
+			if p.calendar() == nil && p.checkJobs() == nil {
+				w.note("ready", "10 个服务、网站入口、交易日和"+period+"调度复验通过", false)
+				if len(w.Pending) == 0 {
+					return true
+				}
+			}
+		}
+		time.Sleep(5 * time.Second)
+	}
+	w.note("incomplete", "开机检查未完成，请核对服务、网站入口、交易日和调度", true)
+	return false
 }
 
 // Compare posted rows to the latest cached universe from before today.
@@ -662,7 +706,7 @@ func (w *watch) run() {
 		}
 		fast := !now.Before(w.signal.Add(-2*time.Minute)) && now.Before(w.signal.Add(3*time.Minute))
 		if !now.Before(nextHealth) {
-			w.health()
+			w.health(services)
 			w.flush()
 			nextHealth = now.Add(15 * time.Second)
 			if fast {
@@ -757,14 +801,17 @@ func (w *watch) probe() error {
 }
 func main() {
 	day := flag.String("date", "", "Shanghai trading date")
-	period := flag.String("period", "", "morning or afternoon")
+	period := flag.String("period", "", "morning, afternoon or boot")
 	dir := flag.String("dir", "", "state directory")
 	flag.Parse()
-	if _, err := time.Parse("2006-01-02", *day); err != nil || (*period != "morning" && *period != "afternoon") || *dir == "" {
+	if _, err := time.Parse("2006-01-02", *day); err != nil || (*period != "morning" && *period != "afternoon" && *period != "boot") || *dir == "" {
 		os.Exit(2)
 	}
 	w := newWatch(*day, *period, *dir)
 	now := time.Now().In(sh)
+	if *period == "boot" && !w.bootWindow(now) {
+		return
+	}
 	if !now.Before(w.end.Add(3 * time.Minute)) {
 		return
 	}
@@ -782,6 +829,12 @@ func main() {
 			os.Exit(4)
 		}
 	}()
+	if *period == "boot" {
+		if !w.boot() {
+			os.Exit(7)
+		}
+		return
+	}
 	if now.Before(w.start) {
 		if err := w.probe(); err != nil {
 			fmt.Println(now, "preflight failed", err)

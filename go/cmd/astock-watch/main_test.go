@@ -12,6 +12,24 @@ import (
 	"github.com/pcdogyu/yuqing/go/internal/model"
 )
 
+func TestBootScope(t *testing.T) {
+	w := newWatch("2026-12-29", "boot", "")
+	start, end := w.at("00:00:00"), w.at("13:45:00")
+	if w.bootWindow(start.Add(-time.Second)) || !w.bootWindow(start) ||
+		!w.bootWindow(end.Add(-time.Second)) || w.bootWindow(end) || w.bootWindow(start.Add(24*time.Hour)) {
+		t.Fatal("wrong cold start date or cutoff")
+	}
+	targets := bootTargets()
+	if len(targets) != 10 || len(services) != 4 || targets["auth-service"] != 8081 || services["auth-service"] != 0 {
+		t.Fatal("incorrect recovery scope")
+	}
+	for name, port := range services {
+		if targets[name] != port {
+			t.Fatalf("wrong boot port for %s", name)
+		}
+	}
+}
+
 func TestAuctionCutoff(t *testing.T) {
 	w := newWatch("2026-12-29", "morning", "")
 	start := w.signal.Add(-time.Minute)
