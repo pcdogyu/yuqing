@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
 
+import datetime as dt
+import gzip
+import io
+import json
+import tempfile
 import threading
 import time
 import unittest
@@ -81,6 +86,142 @@ class TencentAuctionTest(unittest.TestCase):
         with patch.object(service.urllib.request, "urlopen", side_effect=TimeoutError()):
             with self.assertRaisesRegex(RuntimeError, "incomplete"):
                 service.fetch_tencent_snapshot(codes, "2026-12-29", 0)
+
+
+class OpeningCollectionTest(unittest.TestCase):
+    day = "2026-12-29"
+    now = dt.datetime(2026, 12, 29, 9, 25, 10, tzinfo=service.SHANGHAI)
+    names = [{"code": str(600000 + i), "name": f"测试{i}"} for i in range(6)]
+
+    def row(self, code, stamp="20261229092505", source="tencent_quote"):
+        return dict(code=code, trade_date=self.day, name="正常名称", quote_time=stamp,
+                    auction_price=10, auction_amount=20000, auction_volume=20, status="ok",
+                    fetched_at="2026-12-29T01:25:09Z", source=source)
+
+    def collect(self, fetch, kept=None, seconds=2):
+        with patch.object(service, "opening_batch", side_effect=fetch), patch.object(service.time, "sleep"):
+            return service.collect_opening_quotes(self.names, self.day, True,
+                                                  time.monotonic() + seconds, kept if kept is not None else {})
+
+    def test_provider_formats_verify_exchange_and_gzip(self):
+        east = {"data": {"diff": [{"f12": "600000", "f14": "浦发银行", "f124": int(self.now.timestamp()),
+                                   "f2": 10, "f5": 20, "f6": 20000}]}}
+        sina = [""] * 33
+        sina[0], sina[3], sina[8], sina[9] = "浦发银行", "10", "2000", "20000"
+        sina[30:32] = ["2026-12-29", "09:25:10"]
+        encoded = ('var hq_str_sh600000="' + ",".join(sina) + '";').encode("gb18030")
+        for source, raw in zip(service.OPENING_SOURCES, (
+                json.dumps(east).encode(), TencentAuctionTest.quote("600000", "20261229092510"), encoded)):
+            stream = io.BytesIO(gzip.compress(raw))
+            stream.headers = {"Content-Encoding": "gzip"}
+            with patch.object(service.urllib.request, "urlopen", return_value=stream):
+                row, = service.opening_batch(source, ["600000"], self.day, 2)
+            self.assertEqual(row["quote_time"], "20261229092510")
+            self.assertEqual(service.opening_quality(row, self.day, True), 3)
+            self.assertEqual(row["auction_volume"], 20)
+        wrong = TencentAuctionTest.quote("600000", "20261229092510").replace(b"v_sh", b"v_sz")
+        self.assertEqual(service.parse_tencent_quote_response(wrong, self.day), [])
+
+    def test_race_combines_valid_only_and_deduplicates(self):
+        barrier = threading.Barrier(3)
+
+        def fetch(source, codes, *_):
+            barrier.wait(1)
+            if source == "eastmoney_ulist":
+                raise ConnectionResetError()
+            selected = codes[:3] if source == "tencent_quote" else codes[3:]
+            return ([self.row(c, source=source) for c in selected] +
+                    [self.row(codes[0], "20261228092505"), self.row("600099"), self.row(selected[0])])
+        rows, stats = self.collect(fetch)
+        self.assertEqual([r["code"] for r in rows], [r["code"] for r in self.names])
+        self.assertEqual((stats["valid"], stats["missing"]), (6, 0))
+        self.assertEqual((stats["tencent_quote"], stats["sina_quote"]), (3, 3))
+
+    def test_short_response_blocks_publish_and_retry_requests_gaps_only(self):
+        kept = {}
+        for stamp in ("20261229092459", "20261229092700", "20261228092530", "20261229092560"):
+            def stale(source, codes, *_):
+                return [self.row(c, stamp if c == "600005" else "20261229092505") for c in codes]
+            rows, stats = self.collect(stale, kept)
+            self.assertFalse(rows)
+            self.assertEqual(stats["missing"], 1)
+        asked = []
+        def recover(source, codes, *_):
+            asked.extend(codes)
+            return [self.row(c) for c in codes]
+        rows, stats = self.collect(recover, kept)
+        self.assertEqual(set(asked), {"600005"})
+        self.assertEqual((len(rows), stats["valid"]), (6, 6))
+
+    def test_slow_provider_not_waited_and_deadline_is_hard(self):
+        blocked, release = threading.Event(), threading.Event()
+        def fetch(source, codes, *_):
+            if source != "sina_quote":
+                blocked.set()
+                release.wait(3)
+                raise TimeoutError()
+            blocked.wait(1)
+            return [self.row(c) for c in codes]
+        try:
+            start = time.monotonic()
+            rows, stats = self.collect(fetch)
+            self.assertEqual(len(rows), 6)
+            empty, stats = self.collect(lambda *_: release.wait(3) and [], seconds=0.08)
+            self.assertFalse(empty)
+            self.assertEqual(stats["missing"], 6)
+            self.assertLess(time.monotonic() - start, 1.5)
+        finally:
+            release.set()
+
+    def test_inactive_never_supplies_prices_or_lowers_valid_ratio(self):
+        placeholder = dict(self.row("600000", "20261229080000"), auction_price=0,
+                           auction_volume=0, auction_amount=0)
+        self.assertEqual(service.opening_quality(placeholder, self.day, False), 0)
+        def flags(source, codes, *_):
+            return [dict(self.row(c, "20261229090000"), market_status="D", auction_volume=0,
+                         auction_amount=0) if c == "600000" else self.row(c) for c in codes]
+        rows, stats = self.collect(flags)
+        self.assertEqual((len(rows), stats["inactive"], stats["valid"]), (5, 1, 5))
+        self.assertNotIn("600000", [r["code"] for r in rows])
+        rows, _ = self.collect(lambda _, codes, *_a: [
+            dict(self.row(c), auction_volume=0, auction_amount=0) for c in codes])
+        self.assertFalse(rows)
+
+    def test_late_retry_and_next_day_cannot_reuse_old_result(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(service, "OPENING_MIN_UNIVERSE", 6):
+            folder = Path(tmp)
+            app = service.AuctionService(folder, 2, 0)
+            self.addCleanup(app._dividend_pool.shutdown)
+            service.write_cache(folder, self.day, {"code_names": self.names})
+            app._matched = {r["code"]: self.row(r["code"]) for r in self.names}
+            app._match_day = self.day
+            late = self.now.replace(minute=26, second=50)
+            with patch.object(service, "opening_now", return_value=late), patch.object(service, "opening_batch") as pull:
+                self.assertFalse(app.fetch_opening(self.day, 0, late)["items"])
+                pull.assert_not_called()
+            tomorrow = late + dt.timedelta(days=1)
+            with patch.object(service, "opening_now", return_value=tomorrow):
+                self.assertFalse(app.fetch_opening("2026-12-30", 0, tomorrow)["items"])
+                self.assertFalse(app._matched)
+
+    def test_full_fetch_keeps_cache_unchanged_on_failure_and_no_preopen_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(service, "OPENING_MIN_UNIVERSE", 6), \
+                patch.object(service, "opening_now", return_value=self.now), \
+                patch.object(service, "local_today", return_value=self.day), \
+                patch.object(service, "load_akshare"), patch.object(service, "latest_trading_day", return_value=self.day), \
+                patch.object(service.time, "sleep"):
+            folder = Path(tmp)
+            app = service.AuctionService(folder, 2, 0)
+            self.addCleanup(app._dividend_pool.shutdown)
+            before = {"items": [self.row("600000", "20261229092000")], "code_names": self.names}
+            service.write_cache(folder, self.day, before)
+            with patch.object(service, "opening_batch", side_effect=TimeoutError()):
+                self.assertFalse(app.fetch({"force": ["1"]})["items"])
+            self.assertEqual(service.read_cache(folder, self.day), before)
+            with patch.object(service, "opening_batch", side_effect=lambda _, codes, *_a: [self.row(c) for c in codes]):
+                payload = app.fetch({"force": ["1"]})
+            self.assertEqual(payload["ok"], 6)
+            self.assertEqual(service.read_cache(folder, self.day)["collection"]["valid"], 6)
 
 
 class DividendEventTest(unittest.TestCase):

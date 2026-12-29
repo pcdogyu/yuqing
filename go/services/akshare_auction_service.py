@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import gzip
 import hashlib
 import html
 import json
@@ -35,6 +36,7 @@ import time
 import traceback
 import urllib.parse
 import urllib.request
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -80,6 +82,11 @@ TENCENT_SNAPSHOT_DEADLINE_SEC = 45
 TENCENT_QUOTE_REQUEST_TIMEOUT_SEC = 5
 TENCENT_AUCTION_FALLBACK_START = dt.time(9, 15)
 TENCENT_AUCTION_FALLBACK_END = dt.time(9, 31, 30)
+SHANGHAI = dt.timezone(dt.timedelta(hours=8))
+OPENING_BATCH_SIZE = 180
+OPENING_SOURCES = ("eastmoney_ulist", "tencent_quote", "sina_quote")
+OPENING_WORKERS = (4, 7, 3)
+OPENING_MIN_UNIVERSE = 5000
 AUCTION_SNAPSHOT_UNIT_NORMALIZE_MIN_ITEMS = 1000
 AUCTION_SNAPSHOT_UNIT_NORMALIZE_AMOUNT_THRESHOLD = 1_000_000_000_000
 AUCTION_SNAPSHOT_UNIT_NORMALIZE_VOLUME_THRESHOLD = 100_000_000
@@ -896,20 +903,20 @@ def parse_tencent_quote_response(
     fetched_at = utc_now_iso()
     items: list[dict[str, Any]] = []
     seen_codes: set[str] = set()
-    for quote in re.findall(r'v_[^=]+="([^"]*)";', text):
+    for symbol, quote in re.findall(r'v_((?:sh|sz)\d{6})="([^"]*)";', text):
         fields = quote.split("~")
         if len(fields) <= 35:
             continue
+        stamp = fields[30].strip()
         if confirm_auction:
             # A recent HTTP response may still carry yesterday's closing print.
-            stamp = fields[30].strip()
             if not re.fullmatch(r"[0-9]{14}", stamp) or stamp[:8] != trade_date.replace("-", ""):
                 continue
-            if not re.fullmatch(r"09(?:2[56][0-5][0-9]|2700)", stamp[8:]):
+            if not re.fullmatch(r"092[56][0-5][0-9]", stamp[8:]):
                 continue
         code = normalize_sh_sz_code(fields[2])
         name = text_value(fields[1])
-        if not code or code in seen_codes or not has_resolved_stock_name(code, name):
+        if not code or tencent_quote_symbol(code) != symbol or code in seen_codes or not has_resolved_stock_name(code, name):
             continue
         seen_codes.add(code)
         price = finite_float(fields[3])
@@ -929,6 +936,8 @@ def parse_tencent_quote_response(
                 "auction_volume": volume,
                 "auction_amount": amount,
                 "source": "tencent_quote",
+                "quote_time": stamp,
+                "market_status": fields[40].strip() if len(fields) > 40 else "",
                 "status": "ok" if amount > 0 or volume > 0 else "no_auction_amount",
                 "fetched_at": fetched_at,
             }
@@ -967,6 +976,200 @@ def latest_cached_code_names(cache_dir: Path, limit: int = 0) -> list[dict[str, 
         if items:
             return items
     return []
+
+
+def opening_now() -> dt.datetime:
+    return dt.datetime.now(SHANGHAI)
+
+
+def opening_symbols(cache_dir: Path, day: str, limit: int) -> list[dict[str, str]]:
+    # Keep the full reference even if a previous request was limited or partial.
+    rows = latest_cached_code_names(cache_dir)
+    if not limit and len(rows) < OPENING_MIN_UNIVERSE:
+        for path in sorted(cache_dir.glob("????-??-??.json"), reverse=True):
+            if path.stem > day:
+                continue
+            cached = read_cache(cache_dir, path.stem) or {}
+            prior = cached.get("code_names") or cached.get("items") or []
+            if len(prior) >= OPENING_MIN_UNIVERSE:
+                rows = prior + rows
+                break
+    extra = read_cache(cache_dir / "universe", day) or {}
+    names = {}
+    for row in rows + extra.get("code_names", []):
+        code = normalize_sh_sz_code(row.get("code"))
+        name = text_value(row.get("name"))
+        if code and code != "000000" and has_resolved_stock_name(code, name):
+            names[code] = name
+    return [{"code": c, "name": n} for c, n in names.items()][:limit or None]
+
+
+def warm_opening_symbols(cache_dir: Path, day: str) -> None:
+    # The strategy already requires the prior session's five-day flow universe.
+    # Supplement the cached symbols without taking prices from this reference.
+    base = os.getenv("YUQING_CONTENT_URL", "http://127.0.0.1:8082").rstrip("/")
+    deadline = time.monotonic() + 35
+    rows = []
+    query = {"indicator": "5日", "page_size": 500}
+    for page in range(1, 15):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("symbol refresh deadline")
+        url = base + "/api/v1/a-stock/stock-fund-flows?" + urllib.parse.urlencode(dict(query, page=page))
+        with urllib.request.urlopen(url, timeout=min(5, remaining)) as response:
+            data = json.load(response)["data"]
+        if not data["date"] or data["date"] > day or data["date"] != query.setdefault("date", data["date"]):
+            raise ValueError("inconsistent symbol reference date")
+        rows.extend({"code": row["code"], "name": row["name"]} for row in data["items"])
+        if len(rows) == data["total"]:
+            write_cache(cache_dir / "universe", day, {"code_names": rows, "reference_date": data["date"]})
+            return
+    raise ValueError("incomplete symbol reference")
+
+
+def opening_batch(source: str, codes: list[str], day: str, timeout: float) -> list[dict[str, Any]]:
+    headers = {**EASTMONEY_HEADERS, "Accept-Encoding": "gzip"}
+    if source == "eastmoney_ulist":
+        ids = ",".join(f"{tdx_market_for_code(c)}.{c}" for c in codes)
+        url = ("https://push2.eastmoney.com/api/qt/ulist.np/get?"
+               "fltt=2&invt=2&fields=f12,f14,f2,f5,f6,f124&secids=" + ids)
+    else:
+        symbols = ",".join(tencent_quote_symbol(c) for c in codes)
+        if source == "tencent_quote":
+            url = TENCENT_QUOTE_URL + symbols
+            headers["Referer"] = "https://gu.qq.com/"
+        else:
+            url = "https://hq.sinajs.cn/list=" + symbols
+            headers["Referer"] = "https://finance.sina.com.cn/"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as response:
+        raw = response.read()
+        if response.headers.get("Content-Encoding") == "gzip":
+            raw = gzip.decompress(raw)
+    if source == "tencent_quote":
+        return parse_tencent_quote_response(raw, day)
+    if source == "eastmoney_ulist":
+        rows = json.loads(raw)["data"]["diff"]
+        stamps = {}
+        for r in rows:
+            try:
+                stamps[r["f12"]] = dt.datetime.fromtimestamp(int(r["f124"]), SHANGHAI).strftime("%Y%m%d%H%M%S")
+            except (KeyError, ValueError, TypeError, OverflowError, OSError):
+                continue
+        return [dict(row, source=source, quote_time=stamps.get(row["code"], ""))
+                for row in eastmoney_rows_to_items(rows, day, 0)]
+    items = []
+    fetched = utc_now_iso()
+    for symbol, quote in re.findall(r'hq_str_((?:sh|sz)\d{6})="([^"]*)";', raw.decode("gb18030", "replace")):
+        f = quote.split(",")
+        code = symbol[2:]
+        if len(f) < 32 or symbol != tencent_quote_symbol(code) or not has_resolved_stock_name(code, f[0]):
+            continue
+        price, volume, amount = (finite_float(f[i]) for i in (3, 8, 9))
+        items.append({
+            "trade_date": day, "code": code, "name": f[0], "auction_price": price,
+            "auction_volume": volume / 100, "auction_amount": amount, "source": source,
+            "status": "ok" if amount > 0 or volume > 0 else "no_auction_amount",
+            "quote_time": f[30].replace("-", "") + f[31].replace(":", ""), "fetched_at": fetched,
+        })
+    return items
+
+
+def opening_quality(row: dict[str, Any], day: str, confirm: bool) -> int:
+    stamp = row.get("quote_time", "")
+    if row.get("trade_date") != day or not re.fullmatch(r"\d{14}", stamp) or stamp[:8] != day.replace("-", ""):
+        return 0
+    # A D/S flag can account for a non-trading symbol, never supply its price.
+    if row.get("market_status") in ("D", "S") and not (row["auction_amount"] or row["auction_volume"]):
+        return 1
+    # Some delisted symbols still appear in the bulk response as 08:00 placeholders.
+    if not re.fullmatch(r"(?:0[9]|1[0-5])[0-5]\d[0-5]\d", stamp[8:]) or stamp[8:] < "091500":
+        return 0
+    if confirm and not re.fullmatch(r"092[56][0-5]\d", stamp[8:]):
+        return 0
+    if row["auction_price"] > 0 and item_has_usable_amount(row):
+        return 3
+    return 2 if row["auction_volume"] == row["auction_amount"] == 0 else 0
+
+
+def collect_opening_quotes(names: list[dict[str, str]], day: str, confirm: bool,
+                           deadline: float, retained: dict[str, dict[str, Any]]) -> tuple[list, dict]:
+    """Race bounded groups. Only this calling thread merges provider results."""
+    codes = list(dict.fromkeys(row["code"] for row in names))
+    best = {c: opening_quality(retained[c], day, confirm) for c in codes if c in retained}
+    stats = Counter()
+    stats["valid"] = sum(q == 3 for q in best.values())
+    stop = threading.Event()
+    pools = [concurrent.futures.ThreadPoolExecutor(max_workers=n) for n in OPENING_WORKERS]
+
+    def fetch(source, group):
+        remaining = deadline - time.monotonic()
+        if stop.is_set() or remaining <= 0:
+            return []
+        return opening_batch(source, group, day, min(7, remaining))
+
+    try:
+        for attempt in range(3):
+            missing = [c for c in codes if best.get(c, 0) == 0 or best.get(c) == 2]
+            if not missing or time.monotonic() >= deadline:
+                break
+            if attempt and not any(best.get(c, 0) == 0 for c in missing) and stats["valid"] >= len(codes) * 0.8:
+                break
+            if attempt:
+                time.sleep(min(1.5, max(0, deadline - time.monotonic())))
+            size = OPENING_BATCH_SIZE if not attempt else 90
+            groups = [missing[i:i + size] for i in range(0, len(missing), size)]
+            pending = {}
+            for i, (pool, source) in enumerate(zip(pools, OPENING_SOURCES)):
+                # Start on different parts of the universe, then fill gaps.
+                shift = len(groups) * i // len(pools)
+                for group in groups[shift:] + groups[:shift]:
+                    pending[pool.submit(fetch, source, group)] = (source, set(group))
+            unresolved = {c for c in codes if not best.get(c)}
+            stats["rounds"] += 1
+            while pending and time.monotonic() < deadline:
+                done, _ = concurrent.futures.wait(pending, timeout=max(0, deadline - time.monotonic()),
+                                                  return_when=concurrent.futures.FIRST_COMPLETED)
+                for future in done:
+                    if time.monotonic() >= deadline:
+                        break
+                    source, expected = pending.pop(future)
+                    try:
+                        rows = future.result()
+                    except Exception as exc:
+                        reason = type(exc).__name__ + str(getattr(exc, "code", ""))
+                        stats[source + "_" + reason] += 1
+                        continue
+                    stats[source + "_batches"] += 1
+                    for row in rows:
+                        code = row["code"]
+                        if code not in expected:
+                            continue
+                        quality = opening_quality(row, day, confirm)
+                        if quality <= best.get(code, 0) or (quality == 2 and best.get(code) == 1):
+                            continue
+                        best[code], retained[code] = quality, row
+                        unresolved.discard(code)
+                stats["valid"] = sum(q == 3 for q in best.values())
+                if not unresolved and (not confirm or stats["valid"] >= len(codes) * 0.8):
+                    break
+                for f, (_, expected) in list(pending.items()):
+                    if not expected.intersection(unresolved) and stats["valid"] >= len(codes) * 0.8 and f.cancel():
+                        pending.pop(f)
+            if not unresolved and (not confirm or stats["valid"] >= len(codes) * 0.8):
+                break
+    finally:
+        stop.set()
+        for pool in pools:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    items = [retained[c] for c in codes if best.get(c, 0) >= 2]
+    stats["valid"] = sum(q == 3 for q in best.values())
+    stats.update({"universe": len(codes), "missing": sum(not best.get(c) for c in codes),
+                  "inactive": sum(q == 1 for q in best.values())})
+    stats.update(row["source"] for row in items)
+    if stats["missing"] or (confirm and stats["valid"] < len(codes) * 0.8):
+        items = []
+    return items, dict(stats)
 
 
 def fetch_tencent_snapshot(code_names: list[dict[str, str]], trade_date: str, limit: int) -> list[dict[str, Any]]:
@@ -1325,10 +1528,13 @@ def read_cache(cache_dir: Path, trade_date: str) -> dict[str, Any] | None:
 
 def write_cache(cache_dir: Path, trade_date: str, payload: dict[str, Any]) -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
-    cache_path(cache_dir, trade_date).write_text(
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-        encoding="utf-8",
-    )
+    path = cache_path(cache_dir, trade_date)
+    tmp = path.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def item_has_usable_amount(item: dict[str, Any]) -> bool:
@@ -2774,6 +2980,9 @@ class AuctionService:
         self.cache_dir = cache_dir
         self.workers = max(1, workers)
         self.default_limit = max(0, default_limit)
+        self._opening_lock = threading.Lock()
+        self._match_day = ""
+        self._matched = {}
         # AKShare's CNInfo adapter uses a native JavaScript runtime. Concurrent
         # initialization can abort the Windows process, even across HTTP requests.
         # Keep this adapter on one worker, separate from the quote fetch pool.
@@ -2784,7 +2993,7 @@ class AuctionService:
     def health(self) -> dict[str, Any]:
         try:
             load_akshare()
-            return {"status": "ok", "akshare": "ok"}
+            return {"status": "ok", "akshare": "ok", "auction_collector": "opening-multi-v1"}
         except Exception as exc:
             return {"status": "degraded", "akshare": "missing", "error": str(exc)}
 
@@ -2896,15 +3105,69 @@ class AuctionService:
         ak = load_akshare()
         return trading_day_status(ak, first_query_value(query, "date") or local_today())
 
+    def fetch_opening(self, day: str, limit: int, now: dt.datetime) -> dict[str, Any]:
+        confirm = dt.time(9, 25) <= now.time() < dt.time(9, 27)
+        started = time.monotonic()
+        budget = 68 if confirm else 60
+        if confirm:
+            # Leave the scheduler room to validate, transfer and commit before its 09:26:55 deadline.
+            cutoff = now.replace(hour=9, minute=26, second=35, microsecond=0)
+            budget = min(budget, (cutoff - opening_now()).total_seconds())
+        deadline = started + max(0, budget)
+        if not self._opening_lock.acquire(timeout=max(0, min(3, budget))):
+            return {"date": day, "items": [], "warning": "opening collection already running"}
+        try:
+            if day != self._match_day:
+                self._match_day, self._matched = day, {}
+            if not limit and not confirm and now.time() < dt.time(9, 25):
+                try:
+                    warm_opening_symbols(self.cache_dir, day)
+                except Exception as exc:
+                    print("opening symbol refresh failed:", type(exc).__name__, flush=True)
+            names = opening_symbols(self.cache_dir, day, limit)
+            if not names or (not limit and len(names) < OPENING_MIN_UNIVERSE):
+                return {"date": day, "items": [], "warning": f"opening reference too small: {len(names)}"}
+            # Only the scheduled 09:25 request and its same-day retry share verified prints.
+            kept = self._matched if confirm and not limit else {}
+            if confirm and not limit and not kept:
+                # Reuse only same-day explicit delisting flags, never an indicative price.
+                flags = read_cache(self.cache_dir / "inactive", day) or {}
+                kept.update({r["code"]: r for r in flags.get("items", [])
+                             if r.get("market_status") == "D" and opening_quality(r, day, True) == 1})
+            items, stats = collect_opening_quotes(names, day, confirm, deadline, kept)
+            if not limit and now.time() < dt.time(9, 25):
+                inactive = [r for r in kept.values() if r.get("market_status") == "D"
+                            and opening_quality(r, day, False) == 1]
+                write_cache(self.cache_dir / "inactive", day, {"items": inactive})
+            elapsed = time.monotonic() - started
+            if confirm and opening_now() >= cutoff + dt.timedelta(seconds=10):
+                items = []
+            payload = {
+                "date": day, "items": items, "code_names": names, "code_name_count": len(names),
+                "count": len(items), "ok": sum(item_has_usable_amount(r) for r in items),
+                "elapsed_sec": round(elapsed, 3), "fetched_at": utc_now_iso(), "collection": stats,
+            }
+            summary = f"opening {day} confirm={confirm} elapsed={elapsed:.2f}s {stats}"
+            print(summary, flush=True)
+            if not items or not payload["ok"]:
+                payload["warning"] = "insufficient opening coverage: " + summary
+            elif not limit and not stats["missing"]:
+                write_cache(self.cache_dir, day, payload)
+            return payload
+        finally:
+            self._opening_lock.release()
+
     def fetch(self, query: dict[str, list[str]]) -> dict[str, Any]:
         requested_date = first_query_value(query, "date")
         trade_date = normalize_date(requested_date)
         code_value = first_query_value(query, "code") or ""
         explicit_codes = [item.strip().zfill(6) for item in code_value.split(",") if item.strip()]
-        limit = int_value(first_query_value(query, "limit"), self.default_limit)
+        limit = max(0, int_value(first_query_value(query, "limit"), self.default_limit))
         force = first_query_value(query, "force") in {"1", "true", "yes"}
+        now = opening_now()
+        opening = not explicit_codes and trade_date == now.date().isoformat() and tencent_auction_fallback_allowed(now)
 
-        if not force:
+        if not force and not opening:
             cached = read_cache(self.cache_dir, trade_date)
             if cached is not None and payload_has_usable_items(cached):
                 return cached
@@ -2913,7 +3176,7 @@ class AuctionService:
         latest_date = latest_trading_day(ak, local_today())
         if not requested_date:
             trade_date = latest_date
-            if not force:
+            if not force and not opening:
                 cached = read_cache(self.cache_dir, trade_date)
                 if cached is not None and payload_has_usable_items(cached):
                     return cached
@@ -2929,6 +3192,9 @@ class AuctionService:
                 "fetched_at": utc_now_iso(),
             }
 
+        if opening and trade_date == now.date().isoformat():
+            return self.fetch_opening(trade_date, limit, now)
+
         started = time.time()
         warning = ""
         if explicit_codes:
@@ -2943,24 +3209,10 @@ class AuctionService:
             except Exception as exc:
                 items = []
                 warning = f"direct Eastmoney full-market snapshot failed within deadline: {exc}"
-                if tencent_auction_fallback_allowed():
-                    code_names = latest_cached_code_names(self.cache_dir, limit)
-                    if not code_names:
-                        code_names, code_name_warning = load_stock_code_names(ak, limit)
-                    try:
-                        items = fetch_tencent_snapshot(code_names, trade_date, limit)
-                        warning += "; used Tencent quote fallback during the opening auction window"
-                    except Exception as tencent_exc:
-                        warning += f"; Tencent auction fallback failed: {tencent_exc}"
-            # A partial fallback must not shrink the next request's universe.
-            if not warning:
-                code_names = [
-                    {"code": text_value(item.get("code")).zfill(6), "name": text_value(item.get("name"))}
-                    for item in items
-                    if item.get("code") and item.get("name")
-                ]
-            elif not items:
-                code_names = []
+            code_names = [
+                {"code": text_value(item.get("code")).zfill(6), "name": text_value(item.get("name"))}
+                for item in items if item.get("code") and item.get("name")
+            ]
         if code_name_warning:
             warning = ((warning + "; ") if warning else "") + f"code name universe fallback failed: {code_name_warning}"
         items = normalize_auction_snapshot_units(items)
@@ -2976,9 +3228,9 @@ class AuctionService:
         }
         if warning:
             payload["warning"] = warning
-        if payload_has_usable_items(payload):
+        if payload_has_usable_items(payload) and not explicit_codes and not limit:
             write_cache(self.cache_dir, trade_date, payload)
-        elif items:
+        elif items and not payload_has_usable_items(payload):
             payload["warning"] = (
                 (warning + "; ") if warning else ""
             ) + "AKShare returned rows but no usable auction amounts; cache was not updated."
