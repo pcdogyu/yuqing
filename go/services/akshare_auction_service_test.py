@@ -93,6 +93,42 @@ class OpeningCollectionTest(unittest.TestCase):
     now = dt.datetime(2026, 12, 29, 9, 25, 10, tzinfo=service.SHANGHAI)
     names = [{"code": str(600000 + i), "name": f"测试{i}"} for i in range(6)]
 
+    def test_symbol_refresh_pins_prior_day_and_retries_only_failed_page(self):
+        prior = "2026-12-28"
+        rows = [{"code": str(600000 + i), "name": f"股票{i}"} for i in range(501)]
+        def reply(day, page, data):
+            return io.BytesIO(json.dumps({"data": {"dates": [self.day, prior], "date": day,
+                                "page": page, "total": len(rows), "items": data}}).encode())
+        with tempfile.TemporaryDirectory() as tmp, patch.object(service.time, "sleep"):
+            folder = Path(tmp)
+            responses = [reply(self.day, 1, []), reply(prior, 1, rows[:500]), TimeoutError(), reply(prior, 2, rows[500:])]
+            with patch.object(service.urllib.request, "urlopen", side_effect=responses) as pull:
+                self.assertEqual(service.warm_opening_symbols(folder, self.day, time.monotonic()+70), prior)
+                self.assertEqual(pull.call_count, 4)
+                self.assertEqual(pull.call_args_list[-2], pull.call_args_list[-1])
+                self.assertIn("date=" + prior, pull.call_args.args[0])
+            self.assertEqual(len(service.opening_symbols(folder, self.day, 0)), 501)
+            with patch.object(service.urllib.request, "urlopen", side_effect=[
+                    reply(prior, 1, rows[:500]), reply(prior, 2, rows[:1])]):
+                with self.assertRaises(ValueError):
+                    service.warm_opening_symbols(folder, self.day, time.monotonic()+70)
+            self.assertEqual(len(service.opening_symbols(folder, "2026-12-30", 0)), 501)
+
+    def test_no_match_before_0925_requires_successful_reference(self):
+        now = self.now.replace(minute=20)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(service, "OPENING_MIN_UNIVERSE", 6), \
+                patch.object(service, "opening_now", return_value=now), \
+                patch.object(service, "collect_opening_quotes", return_value=(
+                    [dict(self.row("600000"), auction_amount=0, auction_volume=0)], {"missing": 0})):
+            folder = Path(tmp)
+            app = service.AuctionService(folder, 2, 0)
+            self.addCleanup(app._dividend_pool.shutdown)
+            service.write_cache(folder, "2026-12-28", {"code_names": self.names})
+            with patch.object(service, "warm_opening_symbols", side_effect=["2026-12-28", TimeoutError()]):
+                self.assertTrue(app.fetch_opening(self.day, 0, now)["pre_match_ready"])
+                self.assertFalse(app.fetch_opening(self.day, 0, now).get("pre_match_ready"))
+            self.assertIsNone(service.read_cache(folder, self.day))
+
     def row(self, code, stamp="20261229092505", source="tencent_quote"):
         return dict(code=code, trade_date=self.day, name="正常名称", quote_time=stamp,
                     auction_price=10, auction_amount=20000, auction_volume=20, status="ok",

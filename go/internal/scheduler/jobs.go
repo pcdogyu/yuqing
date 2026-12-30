@@ -69,8 +69,13 @@ func (w *Worker) Jobs() []Job {
 			TimeoutSec:     int64(w.cfg.HTTPTimeout / time.Second),
 			RetryCount:     2,
 		}
-		if def.Name == "a-stock-morning-recommendation-preview" || def.Name == "a-stock-morning-recommendation-warmup" {
-			job.TimeoutSec = int64(aStockMorningHTTPTimeout / time.Second)
+		switch def.Name {
+		case "a-stock-afternoon-recommendation-preview":
+			job.TimeoutSec = int64(aStockAfternoonPoolTimeout / time.Second)
+			job.RetryCount = 0
+		case "a-stock-morning-recommendation-preview", "a-stock-morning-recommendation-warmup",
+			"a-stock-afternoon-recommendation", "a-stock-afternoon-open-refresh":
+			job.TimeoutSec = int64(aStockWindowHTTPTimeout / time.Second)
 			job.RetryCount = 0
 		}
 		if run, ok := lastRuns[def.Name]; ok {
@@ -424,7 +429,7 @@ func (w *Worker) jobDefinitions() []jobDefinition {
 			Interval:    24 * time.Hour,
 			Enabled:     true,
 			Run: func(ctx context.Context) error {
-				return w.runAStockRecommendation(ctx, "afternoon", "preopen")
+				return w.runAStockAfternoonWindow(ctx, time.Now(), true)
 			},
 		}, "AStockAfternoonRecommendationPreview", "0 57 12 * * ?"),
 		withJobMeta(jobDefinition{
@@ -444,9 +449,7 @@ func (w *Worker) jobDefinitions() []jobDefinition {
 			Interval:    24 * time.Hour,
 			Enabled:     true,
 			Run: func(ctx context.Context) error {
-				return w.runAStockRecommendationForDateWithOptions(ctx, time.Now().In(aStockLocation()).Format("2006-01-02"), "afternoon", "final", aStockRecommendationRunOptions{
-					SkipWindowCrawl: true, RetryLock: true, RecordPopupReady: true,
-				})
+				return w.runAStockAfternoonWindow(ctx, time.Now(), false)
 			},
 		}, "AStockAfternoonRecommendation", "15 15 13 * * ?"),
 		withJobMeta(jobDefinition{

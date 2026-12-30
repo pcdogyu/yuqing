@@ -22,15 +22,16 @@ import (
 )
 
 type Worker struct {
-	cfg                    config.Config
-	client                 *resty.Client
-	crawlClient            *resty.Client
-	aStockMorningClient    *resty.Client
-	holdingClient          *resty.Client
-	stockResearchPDFClient *resty.Client
-	store                  *sqlitestore.Store
-	mu                     sync.Mutex
-	aStockMu               sync.Mutex
+	cfg                       config.Config
+	client                    *resty.Client
+	crawlClient               *resty.Client
+	aStockWindowClient        *resty.Client
+	aStockAfternoonPoolClient *resty.Client
+	holdingClient             *resty.Client
+	stockResearchPDFClient    *resty.Client
+	store                     *sqlitestore.Store
+	mu                        sync.Mutex
+	aStockMu                  sync.Mutex
 }
 
 func NewWorker(cfg config.Config) *Worker {
@@ -53,8 +54,11 @@ func NewWorker(cfg config.Config) *Worker {
 			SetHeader("X-Service-Token", cfg.ServiceToken),
 		// The exchange-clock deadline bounds confirmation, without the
 		// shorter crawler timeout or automatic retries of a publish request.
-		aStockMorningClient: resty.New().
-			SetTimeout(aStockMorningHTTPTimeout).
+		aStockWindowClient: resty.New().
+			SetTimeout(aStockWindowHTTPTimeout).
+			SetHeader("X-Service-Token", cfg.ServiceToken),
+		aStockAfternoonPoolClient: resty.New().
+			SetTimeout(aStockAfternoonPoolTimeout).
 			SetHeader("X-Service-Token", cfg.ServiceToken),
 		holdingClient: resty.New().
 			SetTimeout(aStockHoldingsHTTPTimeout(crawlTimeout)).

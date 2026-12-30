@@ -1348,6 +1348,9 @@ func TestRunAStockAfternoonOpenRefreshForDateRefreshesExistingAfternoonSelection
 		if r.URL.Query().Get("date") != "2026-06-24" || r.URL.Query().Get("period") != "afternoon" || r.URL.Query().Get("phase") != "final" {
 			t.Fatalf("unexpected gateway query: %s", r.URL.RawQuery)
 		}
+		if r.URL.Query().Get("refresh_mode") != "preserve_locked" || r.URL.Query().Get("skip_shadow") != "1" {
+			t.Errorf("refresh must preserve locked picks and skip shadow: %v", r.URL.Query())
+		}
 		gatewayCalls = append(gatewayCalls, r.URL.Query().Get("date")+"/"+r.URL.Query().Get("period"))
 		w.WriteHeader(http.StatusOK)
 	}))

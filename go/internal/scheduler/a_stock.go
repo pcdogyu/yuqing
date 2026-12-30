@@ -22,7 +22,8 @@ var aStockRecommendationSources = astocknews.SourceTypes()
 const (
 	aStockIncrementalNewsLookback  = 30 * time.Minute
 	aStockIncrementalNewsLookahead = 2 * time.Minute
-	aStockMorningHTTPTimeout       = 150 * time.Second
+	aStockWindowHTTPTimeout        = 150 * time.Second
+	aStockAfternoonPoolTimeout     = 5 * time.Minute
 )
 
 var (
@@ -193,12 +194,42 @@ type aStockExactSnapshotBackfillSummary struct {
 	Failures  []string
 }
 
+// Hold the generation lock only within the active phase. In particular, a
+// delayed news crawl must release it before the 13:15:15 confirmation.
+func (w *Worker) runAStockAfternoonWindow(ctx context.Context, now time.Time, preview bool) error {
+	now = now.In(aStockLocation())
+	day := now.Format("2006-01-02")
+	start, end, phase := "13:15:15", "13:30:00", "final"
+	if preview {
+		start, end, phase = "12:57:00", "13:14:30", "preopen"
+	}
+	if stamp := now.Format("15:04:05"); stamp < start || stamp >= end {
+		return jobSkippedError{message: "a-stock afternoon task outside " + start + "-" + end}
+	}
+	until, err := time.ParseInLocation("2006-01-02 15:04:05", day+" "+end, now.Location())
+	if err != nil {
+		return err
+	}
+	work, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	return w.runAStockAfternoonForDate(work, day, phase)
+}
+
+func (w *Worker) runAStockAfternoonForDate(ctx context.Context, day, phase string) error {
+	final := phase == "final"
+	// The portal saves the official snapshot before running the three optional
+	// shadow strategies. Keep those on the daily refresh, off the popup path.
+	return w.runAStockRecommendationForDateWithOptions(ctx, day, "afternoon", phase, aStockRecommendationRunOptions{
+		SkipShadow: true, SkipWindowCrawl: final, RetryLock: final, RecordPopupReady: final,
+	})
+}
+
 func (w *Worker) runAStockAfternoonOpenRefresh(ctx context.Context) error {
 	return w.runAStockAfternoonOpenRefreshForDate(ctx, time.Now().In(aStockLocation()).Format("2006-01-02"))
 }
 
 func (w *Worker) runAStockAfternoonOpenRefreshForDate(ctx context.Context, strategyDate string) error {
-	return w.runAStockBacktestRefreshForDate(ctx, strategyDate, 0, []string{"afternoon"}, "a-stock afternoon open refresh")
+	return w.runAStockBacktestRefreshForDate(ctx, strategyDate, 0, []string{"afternoon"}, "a-stock afternoon open refresh", true)
 }
 
 func (w *Worker) runAStockDailyBacktestRefresh(ctx context.Context) error {
@@ -206,10 +237,10 @@ func (w *Worker) runAStockDailyBacktestRefresh(ctx context.Context) error {
 }
 
 func (w *Worker) runAStockDailyBacktestRefreshForDate(ctx context.Context, strategyDate string, previousTradingDays int) error {
-	return w.runAStockBacktestRefreshForDate(ctx, strategyDate, previousTradingDays, []string{"morning", "afternoon", "evening"}, "a-stock daily backtest refresh")
+	return w.runAStockBacktestRefreshForDate(ctx, strategyDate, previousTradingDays, []string{"morning", "afternoon", "evening"}, "a-stock daily backtest refresh", false)
 }
 
-func (w *Worker) runAStockBacktestRefreshForDate(ctx context.Context, strategyDate string, previousTradingDays int, periods []string, label string) error {
+func (w *Worker) runAStockBacktestRefreshForDate(ctx context.Context, strategyDate string, previousTradingDays int, periods []string, label string, skipShadow bool) error {
 	unlock, lockErr := w.tryLockAStockRecommendationGeneration(label)
 	if lockErr != nil {
 		return lockErr
@@ -246,7 +277,7 @@ func (w *Worker) runAStockBacktestRefreshForDate(ctx context.Context, strategyDa
 			summary.Missing++
 			continue
 		}
-		if err := w.refreshAStockRecommendationBacktestSnapshot(ctx, target.StrategyDate, target.Period); err != nil {
+		if err := w.refreshAStockRecommendationBacktestSnapshot(ctx, target.StrategyDate, target.Period, skipShadow); err != nil {
 			summary.Failed++
 			summary.Failures = append(summary.Failures, fmt.Sprintf("%s: %v", aStockBacktestRefreshTargetLabel(target), err))
 			continue
@@ -867,6 +898,9 @@ func (w *Worker) runAStockAuctionCapture(ctx context.Context, tradeDate string, 
 		}
 	}
 	if len(payload.Items) == 0 || okCount == 0 {
+		if captureSlot == "0920" && payload.PreMatchReady && len(payload.Items) > 0 && payload.Date == started.Format("2006-01-02") {
+			return aStockAuctionCrawlResult{}, jobSkippedError{message: "09:20 股票清单预热完成，尚无撮合成交，等待 09:25 正式竞价"}
+		}
 		message := nonEmpty(strings.TrimSpace(payload.Message), strings.TrimSpace(payload.Warning))
 		if message == "" {
 			if len(payload.Items) == 0 {
@@ -1610,11 +1644,12 @@ func decodeAStockMarginTradingPayload(body []byte) (aStockMarginTradingPayload, 
 }
 
 type aStockAuctionPayload struct {
-	Date      string                      `json:"date"`
-	Items     []model.AStockAuctionAmount `json:"items"`
-	CodeNames []model.AStockCodeName      `json:"code_names"`
-	Message   string                      `json:"message"`
-	Warning   string                      `json:"warning"`
+	PreMatchReady bool                        `json:"pre_match_ready"`
+	Date          string                      `json:"date"`
+	Items         []model.AStockAuctionAmount `json:"items"`
+	CodeNames     []model.AStockCodeName      `json:"code_names"`
+	Message       string                      `json:"message"`
+	Warning       string                      `json:"warning"`
 }
 
 func decodeAStockAuctionPayload(body []byte) (aStockAuctionPayload, error) {
@@ -2074,8 +2109,8 @@ func (w *Worker) runAStockRecommendationForDateWithOptions(ctx context.Context, 
 		return fmt.Errorf("a-stock confirmation returned a mismatched date, period or phase")
 	}
 	w.recordAStockRecommendationGenerateResult(ctx, strategyDate, period, normalizedPhase, label, crawlSummary, generateResult, generationStarted, generationFinished)
-	if confirm && strings.TrimSpace(generateResult.LoadMessage) != "" {
-		return fmt.Errorf("a-stock confirmation failed: %s", generateResult.LoadMessage)
+	if (confirm || (period == "afternoon" && opts.SkipShadow)) && strings.TrimSpace(generateResult.LoadMessage) != "" {
+		return fmt.Errorf("a-stock %s %s failed: %s", period, normalizedPhase, generateResult.LoadMessage)
 	}
 	if opts.RecordPopupReady {
 		w.recordAStockPopupReadyResult(ctx, strategyDate, period, normalizedPhase, generateResult, generationFinished)
@@ -2242,8 +2277,12 @@ func (w *Worker) generateAStockRecommendationSnapshot(ctx context.Context, strat
 	return w.generateAStockRecommendationSnapshotWithMode(ctx, strategyDate, period, phase, "")
 }
 
-func (w *Worker) refreshAStockRecommendationBacktestSnapshot(ctx context.Context, strategyDate string, period string) error {
-	return w.generateAStockRecommendationSnapshotWithMode(ctx, strategyDate, period, "final", "preserve_locked")
+func (w *Worker) refreshAStockRecommendationBacktestSnapshot(ctx context.Context, strategyDate string, period string, skipShadow bool) error {
+	result, err := w.generateAStockRecommendationSnapshotWithModeFundFlowAndShadowResult(ctx, strategyDate, period, "final", "preserve_locked", false, skipShadow)
+	if err == nil && skipShadow && result.LoadMessage != "" {
+		return fmt.Errorf("a-stock refresh failed: %s", result.LoadMessage)
+	}
+	return err
 }
 
 func (w *Worker) generateAStockRecommendationSnapshotWithMode(ctx context.Context, strategyDate string, period string, phase string, refreshMode string) error {
@@ -2273,8 +2312,10 @@ func (w *Worker) generateAStockRecommendationSnapshotWithModeFundFlowAndShadowRe
 		Data aStockRecommendationGenerateResult `json:"data"`
 	}
 	client := w.crawlClient
-	if skipShadow && period == "morning" && phase == "preopen" {
-		client = w.aStockMorningClient
+	if skipShadow && period == "afternoon" && phase == "preopen" {
+		client = w.aStockAfternoonPoolClient
+	} else if skipShadow && (period == "morning" && phase == "preopen" || period == "afternoon") {
+		client = w.aStockWindowClient
 	}
 	req := client.R().
 		SetContext(ctx).
@@ -2299,6 +2340,11 @@ func (w *Worker) generateAStockRecommendationSnapshotWithModeFundFlowAndShadowRe
 		return aStockRecommendationGenerateResult{}, fmt.Errorf("a-stock recommendation generate failed: %s", resp.Status())
 	}
 	result := envelope.Data
+	if skipShadow && period == "afternoon" && refreshMode == "" {
+		if result.StrategyDate != strategyDate || result.Period != period || result.Phase != phase {
+			return aStockRecommendationGenerateResult{}, fmt.Errorf("missing or mismatched afternoon generation result")
+		}
+	}
 	if result.StrategyDate == "" {
 		result.StrategyDate = normalizeAStockRecommendationDate(strategyDate)
 	}

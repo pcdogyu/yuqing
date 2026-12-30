@@ -994,9 +994,17 @@ def opening_symbols(cache_dir: Path, day: str, limit: int) -> list[dict[str, str
             if len(prior) >= OPENING_MIN_UNIVERSE:
                 rows = prior + rows
                 break
-    extra = read_cache(cache_dir / "universe", day) or {}
+    # A failed refresh must not discard the last complete supplement.
+    universe = cache_dir / "universe"
+    extra = read_cache(universe, day)
+    if not extra:
+        for path in sorted(universe.glob("????-??-??.json"), reverse=True):
+            if path.stem < day:
+                extra = read_cache(universe, path.stem)
+                if extra:
+                    break
     names = {}
-    for row in rows + extra.get("code_names", []):
+    for row in rows + (extra or {}).get("code_names", []):
         code = normalize_sh_sz_code(row.get("code"))
         name = text_value(row.get("name"))
         if code and code != "000000" and has_resolved_stock_name(code, name):
@@ -1004,27 +1012,45 @@ def opening_symbols(cache_dir: Path, day: str, limit: int) -> list[dict[str, str
     return [{"code": c, "name": n} for c, n in names.items()][:limit or None]
 
 
-def warm_opening_symbols(cache_dir: Path, day: str) -> None:
+def warm_opening_symbols(cache_dir: Path, day: str, deadline: float) -> str:
     # The strategy already requires the prior session's five-day flow universe.
     # Supplement the cached symbols without taking prices from this reference.
     base = os.getenv("YUQING_CONTENT_URL", "http://127.0.0.1:8082").rstrip("/")
-    deadline = time.monotonic() + 35
-    rows = []
-    query = {"indicator": "5日", "page_size": 500}
-    for page in range(1, 15):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("symbol refresh deadline")
-        url = base + "/api/v1/a-stock/stock-fund-flows?" + urllib.parse.urlencode(dict(query, page=page))
-        with urllib.request.urlopen(url, timeout=min(5, remaining)) as response:
-            data = json.load(response)["data"]
-        if not data["date"] or data["date"] > day or data["date"] != query.setdefault("date", data["date"]):
-            raise ValueError("inconsistent symbol reference date")
-        rows.extend({"code": row["code"], "name": row["name"]} for row in data["items"])
-        if len(rows) == data["total"]:
-            write_cache(cache_dir / "universe", day, {"code_names": rows, "reference_date": data["date"]})
-            return
-    raise ValueError("incomplete symbol reference")
+    def pull(page: int, date: str = "") -> dict:
+        query = {"indicator": "5日", "page_size": 500, "page": page, "date": date}
+        url = base + "/api/v1/a-stock/stock-fund-flows?" + urllib.parse.urlencode(query)
+        for attempt in range(3):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"symbol refresh deadline on page {page}")
+            try:
+                with urllib.request.urlopen(url, timeout=min(12, remaining)) as response:
+                    return json.load(response)["data"]
+            except (OSError, ValueError) as exc:
+                if attempt == 2:
+                    raise RuntimeError(f"symbol reference page {page}: {type(exc).__name__}") from exc
+                time.sleep(min(0.3 * (attempt + 1), max(0, deadline - time.monotonic())))
+
+    first = pull(1)
+    date = max((d for d in first.get("dates", []) if d < day), default="")
+    if not date:
+        raise ValueError("no prior symbol reference")
+    if first["date"] != date:
+        first = pull(1, date)
+    total = first["total"]
+    if not 1 <= total <= 7000:
+        raise ValueError("invalid symbol reference size")
+    rows = {}
+    for page in range(1, math.ceil(total / 500) + 1):
+        data = first if page == 1 else pull(page, date)
+        if data["date"] != date or data["total"] != total or data["page"] != page:
+            raise ValueError("symbol reference changed during pagination")
+        for row in data["items"]:
+            rows[row["code"]] = {"code": row["code"], "name": row["name"]}
+    if len(rows) != total or time.monotonic() >= deadline:
+        raise ValueError("incomplete or late symbol reference")
+    write_cache(cache_dir / "universe", day, {"code_names": list(rows.values()), "reference_date": date})
+    return date
 
 
 def opening_batch(source: str, codes: list[str], day: str, timeout: float) -> list[dict[str, Any]]:
@@ -2993,7 +3019,7 @@ class AuctionService:
     def health(self) -> dict[str, Any]:
         try:
             load_akshare()
-            return {"status": "ok", "akshare": "ok", "auction_collector": "opening-multi-v1"}
+            return {"status": "ok", "akshare": "ok", "auction_collector": "opening-multi-v2"}
         except Exception as exc:
             return {"status": "degraded", "akshare": "missing", "error": str(exc)}
 
@@ -3108,7 +3134,10 @@ class AuctionService:
     def fetch_opening(self, day: str, limit: int, now: dt.datetime) -> dict[str, Any]:
         confirm = dt.time(9, 25) <= now.time() < dt.time(9, 27)
         started = time.monotonic()
+        warmup = not limit and now.time() < dt.time(9, 25)
         budget = 68 if confirm else 60
+        if warmup:
+            budget = min(100, (now.replace(hour=9, minute=24, second=30, microsecond=0) - opening_now()).total_seconds())
         if confirm:
             # Leave the scheduler room to validate, transfer and commit before its 09:26:55 deadline.
             cutoff = now.replace(hour=9, minute=26, second=35, microsecond=0)
@@ -3119,11 +3148,12 @@ class AuctionService:
         try:
             if day != self._match_day:
                 self._match_day, self._matched = day, {}
-            if not limit and not confirm and now.time() < dt.time(9, 25):
+            reference = ""
+            if warmup:
                 try:
-                    warm_opening_symbols(self.cache_dir, day)
+                    reference = warm_opening_symbols(self.cache_dir, day, min(deadline - 15, started + 70))
                 except Exception as exc:
-                    print("opening symbol refresh failed:", type(exc).__name__, flush=True)
+                    print("opening symbol refresh failed:", type(exc).__name__, str(exc)[:100], flush=True)
             names = opening_symbols(self.cache_dir, day, limit)
             if not names or (not limit and len(names) < OPENING_MIN_UNIVERSE):
                 return {"date": day, "items": [], "warning": f"opening reference too small: {len(names)}"}
@@ -3135,7 +3165,7 @@ class AuctionService:
                 kept.update({r["code"]: r for r in flags.get("items", [])
                              if r.get("market_status") == "D" and opening_quality(r, day, True) == 1})
             items, stats = collect_opening_quotes(names, day, confirm, deadline, kept)
-            if not limit and now.time() < dt.time(9, 25):
+            if warmup:
                 inactive = [r for r in kept.values() if r.get("market_status") == "D"
                             and opening_quality(r, day, False) == 1]
                 write_cache(self.cache_dir / "inactive", day, {"items": inactive})
@@ -3149,7 +3179,10 @@ class AuctionService:
             }
             summary = f"opening {day} confirm={confirm} elapsed={elapsed:.2f}s {stats}"
             print(summary, flush=True)
-            if not items or not payload["ok"]:
+            if warmup and items and reference and not payload["ok"] and not stats["missing"]:
+                payload["pre_match_ready"] = True
+                payload["message"] = f"09:20 reference {reference} ready, awaiting 09:25 match"
+            elif not items or not payload["ok"]:
                 payload["warning"] = "insufficient opening coverage: " + summary
             elif not limit and not stats["missing"]:
                 write_cache(self.cache_dir, day, payload)

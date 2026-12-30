@@ -14,6 +14,90 @@ import (
 	"github.com/pcdogyu/yuqing/go/internal/model"
 )
 
+func TestAfternoonSubmissionDoesNotWaitForShadow(t *testing.T) {
+	for _, phase := range []string{"preopen", "final"} {
+		t.Run(phase, func(t *testing.T) {
+			const day = "2026-12-30"
+			t.Setenv("YUQING_A_STOCK_NEWS_SOURCE_CONFIG", filepath.Join(t.TempDir(), "sources.json"))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/v1/admin/tasks/crawl", "/api/v1/articles":
+					if phase == "final" {
+						t.Errorf("confirmation repeated news crawl")
+					}
+				case "/internal/a-stock/recommendations/generate":
+					q := r.URL.Query()
+					if q.Get("skip_shadow") != "1" || q.Get("period") != "afternoon" || q.Get("phase") != phase || q.Get("date") != day || q.Get("refresh_mode") != "" {
+						t.Errorf("unexpected generate request %v", q)
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": aStockRecommendationGenerateResult{
+						StrategyDate: day, Period: "afternoon", Phase: phase, RecommendationCount: 1,
+					}})
+				default:
+					t.Errorf("unexpected %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			worker := NewWorker(config.Config{ContentURL: server.URL, GatewayWebURL: server.URL, CrawlerURL: server.URL,
+				DatabasePath: filepath.Join(t.TempDir(), "tasks.db"), HTTPTimeout: time.Second})
+			defer worker.Close()
+			if err := worker.runAStockAfternoonForDate(context.Background(), day, phase); err != nil {
+				t.Fatal(err)
+			}
+			runs := worker.lastTaskRunsByName(context.Background())
+			if runs["a-stock-recommendation-generate:afternoon:"+phase].Status != "success" {
+				t.Fatalf("missing generation: %+v", runs)
+			}
+			if (runs["a-stock-popup-ready:afternoon"].Status == "success") != (phase == "final") {
+				t.Fatalf("popup status: %+v", runs)
+			}
+		})
+	}
+}
+
+func TestAfternoonFailureDoesNotAdvertisePopup(t *testing.T) {
+	for _, payload := range []string{
+		`{}`,
+		`{"data":{"strategy_date":"2026-12-30","period":"afternoon","phase":"final","recommendation_count":1,"load_message":"failed"}}`,
+		`{"data":{"strategy_date":"2026-12-30","period":"afternoon","phase":"preopen","recommendation_count":1}}`,
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(payload))
+		}))
+		worker := NewWorker(config.Config{GatewayWebURL: server.URL, DatabasePath: filepath.Join(t.TempDir(), "tasks.db")})
+		err := worker.runAStockAfternoonForDate(context.Background(), "2026-12-30", "final")
+		server.Close()
+		if err == nil || worker.lastTaskRunsByName(context.Background())["a-stock-popup-ready:afternoon"].Status != "" {
+			t.Fatalf("invalid popup for %s", payload)
+		}
+		_ = worker.Close()
+	}
+}
+
+func TestWarmupNoTradesOnlySkipsWhenReferenceReady(t *testing.T) {
+	for _, tc := range []struct {
+		slot        string
+		ready, skip bool
+	}{{"0920", true, true}, {"0920", false, false}, {"0925", true, false}} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/api/a-stock/auction" {
+				t.Errorf("unexpected write %s", r.URL)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"date": "2026-12-30", "pre_match_ready": tc.ready, "items": []model.AStockAuctionAmount{{Code: "600000", Name: "浦发银行"}}})
+		}))
+		worker := NewWorker(config.Config{AStockAuctionURL: server.URL, ContentURL: server.URL})
+		result, err := worker.runAStockAuctionCapture(context.Background(), "", tc.slot, time.Date(2026, 12, 30, 9, 20, 0, 0, aStockLocation()))
+		server.Close()
+		var skip jobSkippedError
+		if errors.As(err, &skip) != tc.skip || !tc.skip && (err != nil || !result.Skipped) {
+			t.Fatalf("bad zero handling %+v %+v %v", tc, result, err)
+		}
+		_ = worker.Close()
+	}
+}
+
 func TestAStockMorningDeadlineUsesExchangeClock(t *testing.T) {
 	for _, tc := range []struct {
 		warmup    bool
@@ -80,7 +164,7 @@ func TestAStockMorningConfirmationHonoursCancellation(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("lock wait outlived signal deadline: %v", err)
 	}
-	if got := worker.aStockMorningClient.GetClient().Timeout; got != 150*time.Second {
+	if got := worker.aStockWindowClient.GetClient().Timeout; got != 150*time.Second {
 		t.Fatalf("unexpected HTTP confirmation timeout %v", got)
 	}
 }
