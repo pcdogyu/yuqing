@@ -5,12 +5,74 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/pcdogyu/yuqing/go/internal/model"
 )
+
+func TestConfirmedCountsIgnoreWrongDayAndLaterSlot(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "service.out.log")
+	log := "opening 2026-12-31 confirm=True elapsed=3s {'valid': 5117, 'universe': 5565, 'missing': 0, 'inactive': 348}\n" +
+		"opening 2026-12-31 confirm=False elapsed=4s {'valid': 5160, 'universe': 5565, 'missing': 0, 'inactive': 348}\n"
+	if err := os.WriteFile(p, []byte(log), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got := confirmedCounts("2026-12-31", []string{p})
+	if got["valid"] != 5117 || got["inactive"] != 348 || confirmedCounts("2026-12-30", []string{p}) != nil {
+		t.Fatal(got)
+	}
+}
+
+func TestAfternoonDeadlines(t *testing.T) {
+	w := newWatch("2026-12-31", "afternoon", "")
+	for _, tc := range []struct {
+		key, start, finish, status string
+		fail                       bool
+	}{
+		{"preopen", "12:57:00", "13:10:29", "success", false},
+		{"preopen", "12:57:00", "13:14:31", "success", true},
+		{"trigger", "13:15:15", "13:17:15", "failed", true},
+		{"trigger", "13:15:17", "13:15:45", "success", true},
+		{"refresh", "13:35:00", "13:35:25", "success", false},
+		{"refresh", "13:35:00", "13:37:00", "failed", true},
+	} {
+		if _, bad := w.timing(tc.key, w.at(tc.start), w.at(tc.finish), tc.status); bad != tc.fail {
+			t.Fatal(tc)
+		}
+	}
+	w.deadlines(w.at("13:14:49"))
+	if w.Errors != 0 {
+		t.Fatal(w.Seen)
+	}
+	w.deadlines(w.at("13:18:05"))
+	w.deadlines(w.at("13:18:06"))
+	if w.Errors != 2 || !w.has("overdue-preopen") || !w.has("overdue-trigger") {
+		t.Fatal(w.Seen)
+	}
+	w.Locked = []string{"600000"}
+	w.deadlines(w.at("13:38:00"))
+	if !w.has("overdue-refresh") || !w.has("refresh-snapshot") {
+		t.Fatal(w.Seen)
+	}
+}
+
+func TestTimeoutStillCountsAsObserved(t *testing.T) {
+	w := newWatch("2026-12-31", "afternoon", "")
+	end := w.signal.Add(120 * time.Second)
+	stub(t, func(r *http.Request) any {
+		return []model.TaskRun{{ID: 7, TaskName: "a-stock-afternoon-recommendation", StartedAt: w.signal, FinishedAt: &end, Status: "failed", Message: "context deadline exceeded"}}
+	})
+	w.tasks(end)
+	w.tasks(end)
+	w.deadlines(w.at("13:18:05"))
+	if !strings.Contains(w.Seen["trigger"], "超时") || w.has("overdue-trigger") || w.Errors != 2 {
+		t.Fatal(w.Seen)
+	}
+}
 
 func TestBootScope(t *testing.T) {
 	w := newWatch("2026-12-29", "boot", "")

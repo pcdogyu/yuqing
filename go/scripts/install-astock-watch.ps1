@@ -62,6 +62,7 @@ foreach ($period in @('morning','afternoon')) {
  $minutes=if($period -eq 'morning'){32}else{55}
  $trigger=New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Minutes $minutes)
  $arg='-date {0} -period {1} -dir "{2}"' -f $Day,$period,$dest
+ if($period -eq 'morning' -and (Get-Date) -ge $start.AddMinutes($minutes)){$arg+=' -review-morning'}
  $action=New-ScheduledTaskAction -Execute $binary -Argument $arg -WorkingDirectory $GoRoot
  Register-ScheduledTask -TaskName "$prefix-$period" -Action $action -Trigger $trigger @owner -Settings $settings -Description "Yuqing stock watch $Day" -Force|Out-Null
 }

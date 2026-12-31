@@ -40,8 +40,8 @@ func request(port int, path string, body *model.TaskRun, out any) error {
 	if path == "/healthz" {
 		timeout = 1500 * time.Millisecond
 	}
-	if strings.Contains(path, "page_size=6000") {
-		timeout = 9 * time.Second
+	if strings.Contains(path, "page_size=6000") || strings.Contains(path, "limit=1800") {
+		timeout = 15 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -320,8 +320,17 @@ func (w *watch) checkAuction(page model.AStockAuctionListResult, ref map[string]
 		}
 	}
 	sort.Strings(missing)
-	warning := page.Date != w.day || page.CaptureSlot != "0925" || page.Total != len(page.Items) || len(ref) == 0 || len(missing) > 0 || duplicate > 0 || late > 0 || valid == 0 || valid*10 < len(codes)*8
-	return fmt.Sprintf("总数 %d，唯一 %d，有效 %d，无有效价量 %d，重复 %d，错档或超时 %d，历史代码池 %d，缺失待核 %d %v，最后入库 %s，来源 %v", page.Total, len(codes), valid, invalid, duplicate, late, len(ref), len(missing), missing[:min(len(missing), 8)], stamp(last), source), warning
+	paths, _ := filepath.Glob(filepath.Join("runtime-logs", "akshare-service*.out.log"))
+	recovered, _ := filepath.Glob(filepath.Join(w.dir, "akshare-service*.out.log"))
+	counts := confirmedCounts(w.day, append(paths, recovered...))
+	coverage := len(missing) == 0
+	info := fmt.Sprintf("历史代码池 %d，差异 %d %v", len(ref), len(missing), missing[:min(len(missing), 8)])
+	if counts != nil {
+		coverage = counts["missing"] == 0 && counts["valid"] == valid && counts["universe"] == len(codes)+counts["inactive"] && len(missing) <= counts["inactive"]
+		info = fmt.Sprintf("采集清单 %d，非交易标记 %d，未解析 %d，按总数核对", counts["universe"], counts["inactive"], counts["missing"])
+	}
+	warning := page.Date != w.day || page.CaptureSlot != "0925" || page.Total != len(page.Items) || len(ref) == 0 || !coverage || duplicate > 0 || late > 0 || valid == 0 || valid*10 < len(codes)*8
+	return fmt.Sprintf("总数 %d，唯一 %d，有效 %d，无有效价量 %d，重复 %d，错档或超时 %d，%s，最后入库 %s，来源 %v", page.Total, len(codes), valid, invalid, duplicate, late, info, stamp(last), source), warning
 }
 func (w *watch) auction(now time.Time) {
 	if now.Before(w.signal.Add(-120 * time.Second)) {
@@ -535,6 +544,9 @@ func (w *watch) tasks(now time.Time) {
 				key = "generate"
 			}
 		case "a-stock-auction-crawl":
+			if w.period == "morning" && stamp(r.StartedAt)[:5] == "09:20" {
+				key = "pre-match"
+			}
 			if w.period == "morning" && stamp(r.StartedAt)[:5] == "09:25" {
 				key = "capture"
 			}
@@ -556,12 +568,23 @@ func (w *watch) tasks(now time.Time) {
 		detail := fmt.Sprintf("%s %s", stamp(r.StartedAt), r.Status)
 		if r.FinishedAt != nil {
 			detail += fmt.Sprintf("，结束 %s，耗时 %.1f 秒", stamp(*r.FinishedAt), r.FinishedAt.Sub(r.StartedAt).Seconds())
+			timing, bad := w.timing(key, r.StartedAt, *r.FinishedAt, r.Status)
+			detail += timing
+			fail = fail || bad
+			if strings.Contains(strings.ToLower(r.Message), "timeout") || strings.Contains(strings.ToLower(r.Message), "deadline exceeded") {
+				detail += "，检测到超时"
+			}
+			if key == "pre-match" && fail {
+				detail += "，清单或撮合数据不可用，请核对清单文件时间"
+			}
 		}
 		if key == "trigger" || key == "generate" || key == "popup" {
 			fail = fail || r.StartedAt.Before(w.signal) || r.FinishedAt != nil && !r.FinishedAt.Before(w.deadline)
 			if key == "trigger" {
 				delay := r.StartedAt.Sub(w.signal)
-				detail += fmt.Sprintf("，相对计划 %+.3f 秒", delay.Seconds())
+				if w.period == "morning" {
+					detail += fmt.Sprintf("，相对计划 %+.3f 秒", delay.Seconds())
+				}
 				fail = fail || delay >= time.Second || r.Status != "success"
 			}
 			if key == "popup" {
@@ -697,7 +720,16 @@ func (w *watch) run() {
 	if w.has("summary") {
 		return
 	}
-	w.note("start", "服务器独立跟踪已启动", false)
+	if w.period == "morning" && !time.Now().Before(w.end) {
+		now := time.Now().In(sh)
+		w.note("start", "早盘事后核验，以实际调度和入库时间为准，未重跑选股", false)
+		w.tasks(now)
+		w.checkList(now)
+		w.auction(now)
+		w.pool(now)
+	} else {
+		w.note("start", "服务器独立跟踪已启动", false)
+	}
 	var nextHealth, nextLog, nextBusiness, nextConfig time.Time
 	for {
 		now := time.Now().In(sh)
@@ -737,6 +769,8 @@ func (w *watch) run() {
 		}
 		if !now.Before(nextLog) {
 			w.tasks(now)
+			w.checkList(now)
+			w.deadlines(now)
 			nextLog = now.Add(25 * time.Second)
 			if fast {
 				nextLog = now.Add(6 * time.Second)
@@ -761,7 +795,7 @@ func (w *watch) run() {
 func (w *watch) due() {
 	keys := []string{"pool", "snapshot", "trigger", "generate", "popup"}
 	if w.period == "morning" {
-		keys = append(keys, "capture", "auction-cutoff", "warmup")
+		keys = append(keys, "capture", "auction-cutoff", "warmup", "pre-match", "reference")
 	} else {
 		keys = append(keys, "preopen", "news")
 	}
@@ -803,6 +837,7 @@ func main() {
 	day := flag.String("date", "", "Shanghai trading date")
 	period := flag.String("period", "", "morning, afternoon or boot")
 	dir := flag.String("dir", "", "state directory")
+	review := flag.Bool("review-morning", false, "read completed morning evidence only")
 	flag.Parse()
 	if _, err := time.Parse("2006-01-02", *day); err != nil || (*period != "morning" && *period != "afternoon" && *period != "boot") || *dir == "" {
 		os.Exit(2)
@@ -812,7 +847,10 @@ func main() {
 	if *period == "boot" && !w.bootWindow(now) {
 		return
 	}
-	if !now.Before(w.end.Add(3 * time.Minute)) {
+	if *review && (*period != "morning" || now.Before(w.end) || now.Format("2006-01-02") != *day) {
+		return
+	}
+	if !*review && !now.Before(w.end.Add(3*time.Minute)) {
 		return
 	}
 	log, err := os.OpenFile(filepath.Join(*dir, *period+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
