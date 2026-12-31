@@ -64,6 +64,14 @@ func NewPostgres(dsn string) (*Store, error) {
 		return nil, err
 	}
 	store := &Store{db: newDB(db, "postgres"), driver: "postgres"}
+	if os.Getenv("YUQING_POSTGRES_PREMIGRATED") == "1" {
+		// A rolling restart on a pre-migrated database must not wait for DDL locks.
+		if _, err := db.ExecContext(ctx, "SELECT trade_date, code, name, indicator, rank, main_net_inflow FROM a_stock_stock_fund_flows LIMIT 0"); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		return store, nil
+	}
 	if err := store.migratePostgres(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
