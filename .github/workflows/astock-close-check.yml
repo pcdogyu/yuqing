@@ -19,4 +19,7 @@ jobs:
         with:
           go-version: '1.25.x'
           cache: false
+      - run: go test ./internal/astockcalendar
+      - run: python -m unittest akshare_auction_service_test.ClosingCalendarTest
+        working-directory: go/services
       - run: go test -vet=off ./internal/portal ./internal/scheduler -count=1 -run 'TestClosingRepair|TestRunAStockDailyBacktestRefresh|TestRunAStockBacktestRefreshJobsSkipNonTradingDay|TestAStockBacktestUses|TestAStockBacktestPageRenders'
