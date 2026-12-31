@@ -27,6 +27,8 @@ type aStockPerformanceSnapshot struct {
 }
 
 type aStockPerformanceRecommendation struct {
+	StrategyKey  string
+	Reason       string
 	Rank         int
 	Hotspot      string
 	Code         string
@@ -50,7 +52,7 @@ type aStockPerformanceBacktestRow struct {
 func (s *Store) UpsertAStockRecommendationShadowSnapshot(ctx context.Context, snapshot model.AStockRecommendationShadowSnapshot) (model.AStockRecommendationSnapshotUpsertResult, error) {
 	result := model.AStockRecommendationSnapshotUpsertResult{}
 	strategyKey := normalizeAStockPerformanceStrategy(snapshot.StrategyKey)
-	if strategyKey == aStockPerformanceStrategyOfficial {
+	if strategyKey == aStockPerformanceStrategyOfficial || strategyKey == model.AStockRobustV2Strategy {
 		return result, nil
 	}
 	snapshot.StrategyDate = strings.TrimSpace(snapshot.StrategyDate)
@@ -166,6 +168,13 @@ func normalizeAStockPerformanceStrategy(strategy string) string {
 }
 
 func (s *Store) loadAStockPerformanceSnapshots(ctx context.Context, filter model.AStockRecommendationPerformanceFilter) ([]aStockPerformanceSnapshot, error) {
+	if filter.Strategy == model.AStockRobustV2Strategy {
+		// v2 is a subset of official recommendations, never a shadow snapshot.
+		if filter.StartDate < model.AStockRobustV2Start {
+			filter.StartDate = model.AStockRobustV2Start
+		}
+		return s.loadAStockOfficialPerformanceSnapshots(ctx, filter)
+	}
 	if filter.Strategy == aStockPerformanceStrategyOfficial {
 		return s.loadAStockOfficialPerformanceSnapshots(ctx, filter)
 	}
@@ -240,6 +249,7 @@ type aStockPerformanceAccumulator struct {
 }
 
 type aStockPerformanceBucket struct {
+	t5                  *aStockPerformanceBucket // Only populated for period groups.
 	dimension           string
 	key                 string
 	recommendationCount int
@@ -272,6 +282,17 @@ func (a *aStockPerformanceAccumulator) addSnapshot(snapshot aStockPerformanceSna
 		}
 	}
 	for _, rec := range recommendations {
+		if a.filter.Strategy == model.AStockRobustV2Strategy {
+			// Historical snapshots predate StrategyKey. A price refresh may
+			// replace the window status, but preserves each selection reason.
+			if snapshot.Period != "morning" && snapshot.Period != "afternoon" {
+				continue
+			}
+			if rec.StrategyKey != model.AStockRobustV2Strategy &&
+				(rec.StrategyKey != "" || !strings.HasPrefix(strings.TrimSpace(rec.Reason), model.AStockRobustV2Label+" · ")) {
+				continue
+			}
+		}
 		code := astockcode.Normalize(rec.Code)
 		if code == "" {
 			continue
@@ -285,7 +306,14 @@ func (a *aStockPerformanceAccumulator) addSnapshot(snapshot aStockPerformanceSna
 			a.horizons[day].add(returnValue, dayMatured)
 		}
 		for _, group := range groups {
-			a.group(group.dimension, group.key).add(t1Return, matured)
+			bucket := a.group(group.dimension, group.key)
+			bucket.add(t1Return, matured)
+			if group.dimension == "period" {
+				if bucket.t5 == nil {
+					bucket.t5 = &aStockPerformanceBucket{}
+				}
+				bucket.t5.add(aStockPerformanceReturn(row, 4))
+			}
 		}
 	}
 	return nil
@@ -317,6 +345,19 @@ func (a *aStockPerformanceAccumulator) group(dimension string, key string) *aSto
 	return bucket
 }
 
+func (bucket aStockPerformanceBucket) horizon(day int) model.AStockRecommendationPerformanceHorizon {
+	return model.AStockRecommendationPerformanceHorizon{
+		Day:                 day,
+		RecommendationCount: bucket.recommendationCount,
+		SampleCount:         bucket.sampleCount,
+		WinCount:            bucket.winCount,
+		WinRate:             aStockPerformanceRate(bucket.winCount, bucket.sampleCount),
+		AverageReturn:       aStockPerformanceAverage(bucket.returnSum, bucket.sampleCount),
+		RecommendationCover: aStockPerformanceRate(bucket.sampleCount, bucket.recommendationCount),
+		InsufficientSamples: bucket.sampleCount < aStockPerformanceMinSamples,
+	}
+}
+
 func (a *aStockPerformanceAccumulator) summary() model.AStockRecommendationPerformanceSummary {
 	summary := model.AStockRecommendationPerformanceSummary{
 		Strategy:            a.filter.Strategy,
@@ -334,21 +375,18 @@ func (a *aStockPerformanceAccumulator) summary() model.AStockRecommendationPerfo
 	horizons := make([]model.AStockRecommendationPerformanceHorizon, 0, len(a.horizons))
 	for day := range a.horizons {
 		bucket := a.horizons[day]
-		horizons = append(horizons, model.AStockRecommendationPerformanceHorizon{
-			Day:                 day + 1,
-			RecommendationCount: bucket.recommendationCount,
-			SampleCount:         bucket.sampleCount,
-			WinCount:            bucket.winCount,
-			WinRate:             aStockPerformanceRate(bucket.winCount, bucket.sampleCount),
-			AverageReturn:       aStockPerformanceAverage(bucket.returnSum, bucket.sampleCount),
-			RecommendationCover: aStockPerformanceRate(bucket.sampleCount, bucket.recommendationCount),
-			InsufficientSamples: bucket.sampleCount < aStockPerformanceMinSamples,
-		})
+		horizons = append(horizons, bucket.horizon(day+1))
 	}
 	summary.Horizons = horizons
 	groups := make([]model.AStockRecommendationPerformanceGroup, 0, len(a.groups))
 	for _, bucket := range a.groups {
+		var t5 *model.AStockRecommendationPerformanceHorizon
+		if bucket.t5 != nil {
+			h := bucket.t5.horizon(5)
+			t5 = &h
+		}
 		groups = append(groups, model.AStockRecommendationPerformanceGroup{
+			T5:                  t5,
 			Dimension:           bucket.dimension,
 			Key:                 bucket.key,
 			RecommendationCount: bucket.recommendationCount,

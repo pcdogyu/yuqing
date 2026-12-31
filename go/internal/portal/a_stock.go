@@ -118,6 +118,7 @@ type aStockHotspotStock struct {
 }
 
 type aStockRecommendation struct {
+	StrategyKey     string `json:",omitempty"`
 	Rank            int
 	Hotspot         string
 	Code            string
@@ -1313,10 +1314,17 @@ func (s *Server) handleAStockBacktestPage(w http.ResponseWriter, r *http.Request
 	if stockQuery != "" {
 		stockSearch, stockSearchOK = s.loadAStockRecommendationHistory(stockQuery)
 	}
-	officialPerformance, officialPerformanceOK := s.loadAStockRecommendationPerformance(strategyDate, "all", "official")
-	shadowPerformance, shadowPerformanceOK := s.loadAStockRecommendationPerformance(strategyDate, "all", aStockT1ShadowStrategyKey)
-	auctionStrengthPerformance, auctionStrengthPerformanceOK := s.loadAStockRecommendationPerformance(strategyDate, "all", aStockAuctionStrengthStrategyKey)
-	sectorOptimizationPerformance, sectorOptimizationPerformanceOK := s.loadAStockRecommendationPerformance(strategyDate, "all", aStock0831SectorOptimizationStrategyKey)
+	strategies := []aStockPerformanceStrategy{
+		{key: "official", label: "正式推荐"},
+		{key: model.AStockRobustV2Strategy, label: aStockRobustLabel},
+		{key: aStockT1ShadowStrategyKey, label: aStockT1ShadowStrategyKey},
+		{key: aStockAuctionStrengthStrategyKey, label: aStockAuctionStrengthStrategyKey},
+		{key: aStock0831SectorOptimizationStrategyKey, label: aStock0831SectorOptimizationStrategyKey},
+	}
+	for i := range strategies {
+		row := &strategies[i]
+		row.summary, row.ok = s.loadAStockRecommendationPerformance(strategyDate, "all", row.key)
+	}
 
 	var b strings.Builder
 	b.WriteString(`<style>
@@ -1358,7 +1366,7 @@ func (s *Server) handleAStockBacktestPage(w http.ResponseWriter, r *http.Request
 		}
 		b.WriteString(`</section>`)
 	}
-	renderAStockT1PerformanceSection(&b, officialPerformance, officialPerformanceOK, shadowPerformance, shadowPerformanceOK, auctionStrengthPerformance, auctionStrengthPerformanceOK, sectorOptimizationPerformance, sectorOptimizationPerformanceOK)
+	renderAStockPerformanceSection(&b, strategies)
 	renderAStockBacktestSectionForPathWithSearch(&b, "/a-stock/backtest", strategyDate, ctx.Period, ctx.IgnoreRecent, ctx.IgnoreLimitUp, ctx.IgnoreFundFlow, ctx.FundFlowFilterExplicit, ctx.TodayMarketFilterEnabled, periodContexts, stockQuery, stockSearch, stockSearchOK)
 
 	_ = s.writeSimplePage(w, "a-stock-backtest", "A股回测", b.String())
@@ -3375,146 +3383,111 @@ func renderAStockBacktestSectionForPathWithSearch(b *strings.Builder, targetPath
 	b.WriteString(`</table></div></section>`)
 }
 
-func renderAStockT1PerformanceSection(b *strings.Builder, official model.AStockRecommendationPerformanceSummary, officialOK bool, shadow model.AStockRecommendationPerformanceSummary, shadowOK bool, auctionStrength model.AStockRecommendationPerformanceSummary, auctionStrengthOK bool, sectorOptimization model.AStockRecommendationPerformanceSummary, sectorOptimizationOK bool) {
+type aStockPerformanceStrategy struct {
+	key, label string
+	summary    model.AStockRecommendationPerformanceSummary
+	ok         bool
+}
+
+func renderAStockPerformanceSection(b *strings.Builder, strategies []aStockPerformanceStrategy) {
 	b.WriteString(`<section><h2>T+1～T+5 收益跟踪</h2>`)
-	if !officialOK && !shadowOK && !auctionStrengthOK && !sectorOptimizationOK {
+	available := false
+	for _, row := range strategies {
+		available = available || row.ok
+	}
+	if !available {
 		b.WriteString(`<div class="astock-empty">暂无收益统计，请先生成推荐快照并刷新回测。</div></section>`)
 		return
 	}
-	b.WriteString(`<p class="astock-muted">按各期限收益大于 0 计胜，仅统计已有对应期限回测收益的成熟样本；影子策略不替换正式推荐。</p>`)
-	b.WriteString(`<div class="astock-scroll"><table class="astock-table"><tr><th>策略</th><th>区间</th><th>推荐数</th><th>成熟样本</th><th>胜数</th><th>T+1胜率</th><th>平均T+1</th><th>覆盖率</th><th>状态</th></tr>`)
-	renderAStockT1PerformanceRow(b, "正式推荐", official, officialOK)
-	renderAStockT1PerformanceRow(b, aStockT1ShadowStrategyKey, shadow, shadowOK)
-	renderAStockT1PerformanceRow(b, aStockAuctionStrengthStrategyKey, auctionStrength, auctionStrengthOK)
-	renderAStockT1PerformanceRow(b, aStock0831SectorOptimizationStrategyKey, sectorOptimization, sectorOptimizationOK)
-	b.WriteString(`</table></div>`)
-	renderAStockPerformanceHorizons(b, official, officialOK, shadow, shadowOK, auctionStrength, auctionStrengthOK, sectorOptimization, sectorOptimizationOK)
-	renderAStockT1PerformancePeriodGroups(b, official, officialOK, shadow, shadowOK, auctionStrength, auctionStrengthOK, sectorOptimization, sectorOptimizationOK)
-	b.WriteString(`</section>`)
-}
-
-func renderAStockPerformanceHorizons(b *strings.Builder, official model.AStockRecommendationPerformanceSummary, officialOK bool, shadow model.AStockRecommendationPerformanceSummary, shadowOK bool, auctionStrength model.AStockRecommendationPerformanceSummary, auctionStrengthOK bool, sectorOptimization model.AStockRecommendationPerformanceSummary, sectorOptimizationOK bool) {
-	b.WriteString(`<h3>期限拆分</h3><div class="astock-scroll"><table class="astock-table"><tr><th>策略</th><th>期限</th><th>推荐数</th><th>成熟样本</th><th>胜数</th><th>胜率</th><th>平均收益</th><th>覆盖率</th><th>状态</th></tr>`)
-	renderAStockPerformanceHorizonRows(b, "正式推荐", official, officialOK)
-	renderAStockPerformanceHorizonRows(b, aStockT1ShadowStrategyKey, shadow, shadowOK)
-	renderAStockPerformanceHorizonRows(b, aStockAuctionStrengthStrategyKey, auctionStrength, auctionStrengthOK)
-	renderAStockPerformanceHorizonRows(b, aStock0831SectorOptimizationStrategyKey, sectorOptimization, sectorOptimizationOK)
-	b.WriteString(`</table></div>`)
-}
-
-func renderAStockPerformanceHorizonRows(b *strings.Builder, label string, summary model.AStockRecommendationPerformanceSummary, ok bool) {
-	if !ok {
-		return
-	}
-	horizons := summary.Horizons
-	if len(horizons) == 0 {
-		horizons = []model.AStockRecommendationPerformanceHorizon{{
-			Day:                 1,
-			RecommendationCount: summary.RecommendationCount,
-			SampleCount:         summary.SampleCount,
-			WinCount:            summary.WinCount,
-			WinRate:             summary.WinRate,
-			AverageReturn:       summary.AverageReturn,
-			RecommendationCover: summary.RecommendationCover,
-			InsufficientSamples: summary.InsufficientSamples,
-		}}
-	}
-	for _, horizon := range horizons {
-		status := "可观察"
-		if horizon.InsufficientSamples {
-			status = "样本不足"
-		}
-		b.WriteString(`<tr><td>`)
-		b.WriteString(html.EscapeString(label))
-		b.WriteString(`</td><td>T+`)
-		b.WriteString(fmt.Sprint(horizon.Day))
-		b.WriteString(`</td><td>`)
-		b.WriteString(fmt.Sprint(horizon.RecommendationCount))
-		b.WriteString(`</td><td>`)
-		b.WriteString(fmt.Sprint(horizon.SampleCount))
-		b.WriteString(`</td><td>`)
-		b.WriteString(fmt.Sprint(horizon.WinCount))
-		b.WriteString(`</td><td>`)
-		b.WriteString(html.EscapeString(formatAStockPerformanceRatio(horizon.WinRate)))
-		b.WriteString(`</td><td><span class="`)
-		b.WriteString(html.EscapeString(aStockPctClass(horizon.AverageReturn)))
-		b.WriteString(`">`)
-		b.WriteString(html.EscapeString(formatAStockPct(horizon.AverageReturn)))
-		b.WriteString(`</span></td><td>`)
-		b.WriteString(html.EscapeString(formatAStockPerformanceRatio(horizon.RecommendationCover)))
-		b.WriteString(`</td><td>`)
-		b.WriteString(html.EscapeString(status))
-		b.WriteString(`</td></tr>`)
-	}
-}
-
-func renderAStockT1PerformanceRow(b *strings.Builder, label string, summary model.AStockRecommendationPerformanceSummary, ok bool) {
-	if !ok {
-		b.WriteString(`<tr><td>`)
-		b.WriteString(html.EscapeString(label))
-		b.WriteString(`</td><td colspan="8">暂无统计</td></tr>`)
-		return
-	}
-	status := "可观察"
-	if summary.InsufficientSamples {
-		status = "样本不足"
-	}
-	b.WriteString(`<tr><td>`)
-	b.WriteString(html.EscapeString(label))
-	b.WriteString(`</td><td>`)
-	b.WriteString(html.EscapeString(summary.StartDate + " ~ " + summary.EndDate))
-	b.WriteString(`</td><td>`)
-	b.WriteString(fmt.Sprint(summary.RecommendationCount))
-	b.WriteString(`</td><td>`)
-	b.WriteString(fmt.Sprint(summary.SampleCount))
-	b.WriteString(`</td><td>`)
-	b.WriteString(fmt.Sprint(summary.WinCount))
-	b.WriteString(`</td><td>`)
-	b.WriteString(html.EscapeString(formatAStockPerformanceRatio(summary.WinRate)))
-	b.WriteString(`</td><td><span class="`)
-	b.WriteString(html.EscapeString(aStockPctClass(summary.AverageReturn)))
-	b.WriteString(`">`)
-	b.WriteString(html.EscapeString(formatAStockPct(summary.AverageReturn)))
-	b.WriteString(`</span></td><td>`)
-	b.WriteString(html.EscapeString(formatAStockPerformanceRatio(summary.RecommendationCover)))
-	b.WriteString(`</td><td>`)
-	b.WriteString(html.EscapeString(status))
-	b.WriteString(`</td></tr>`)
-}
-
-func renderAStockT1PerformancePeriodGroups(b *strings.Builder, official model.AStockRecommendationPerformanceSummary, officialOK bool, shadow model.AStockRecommendationPerformanceSummary, shadowOK bool, auctionStrength model.AStockRecommendationPerformanceSummary, auctionStrengthOK bool, sectorOptimization model.AStockRecommendationPerformanceSummary, sectorOptimizationOK bool) {
-	b.WriteString(`<h3>窗口拆分</h3><div class="astock-scroll"><table class="astock-table"><tr><th>策略</th><th>窗口</th><th>成熟样本</th><th>胜数</th><th>T+1胜率</th><th>平均T+1</th></tr>`)
-	renderAStockT1PerformancePeriodGroupRows(b, "正式推荐", official, officialOK)
-	renderAStockT1PerformancePeriodGroupRows(b, aStockT1ShadowStrategyKey, shadow, shadowOK)
-	renderAStockT1PerformancePeriodGroupRows(b, aStockAuctionStrengthStrategyKey, auctionStrength, auctionStrengthOK)
-	renderAStockT1PerformancePeriodGroupRows(b, aStock0831SectorOptimizationStrategyKey, sectorOptimization, sectorOptimizationOK)
-	b.WriteString(`</table></div>`)
-}
-
-func renderAStockT1PerformancePeriodGroupRows(b *strings.Builder, label string, summary model.AStockRecommendationPerformanceSummary, ok bool) {
-	if !ok {
-		return
-	}
-	for _, group := range summary.Groups {
-		if group.Dimension != "period" {
+	fmt.Fprintf(b, `<p class="astock-muted">正式推荐包含%s。该策略自 %s 起单列早午盘实际推荐，影子策略不替换正式推荐。各期限仅统计已有收益的样本，收益大于 0 计胜，-- 表示暂无成熟样本。</p>`, aStockRobustLabel, aStockRobustStart)
+	b.WriteString(`<div class="astock-scroll"><table class="astock-table"><tr><th>策略</th><th>区间</th><th>推荐数</th><th>T+1 样本</th><th>T+1 胜数</th><th>T+1胜率</th><th>平均T+1</th><th>T+5 样本</th><th>T+5 胜率</th><th>平均T+5</th><th>T+1 覆盖率</th><th>T+1 状态</th></tr>`)
+	for _, row := range strategies {
+		summary := row.summary
+		b.WriteString(`<tr><td>` + html.EscapeString(row.label) + `</td>`)
+		if !row.ok {
+			b.WriteString(`<td colspan="11">暂无统计</td></tr>`)
 			continue
 		}
-		b.WriteString(`<tr><td>`)
-		b.WriteString(html.EscapeString(label))
-		b.WriteString(`</td><td>`)
-		b.WriteString(html.EscapeString(aStockPerformancePeriodLabel(group.Key)))
-		b.WriteString(`</td><td>`)
-		b.WriteString(fmt.Sprint(group.SampleCount))
-		b.WriteString(`</td><td>`)
-		b.WriteString(fmt.Sprint(group.WinCount))
-		b.WriteString(`</td><td>`)
-		b.WriteString(html.EscapeString(formatAStockPerformanceRatio(group.WinRate)))
-		b.WriteString(`</td><td><span class="`)
-		b.WriteString(html.EscapeString(aStockPctClass(group.AverageReturn)))
-		b.WriteString(`">`)
-		b.WriteString(html.EscapeString(formatAStockPct(group.AverageReturn)))
-		b.WriteString(`</span></td></tr>`)
+		fmt.Fprintf(b, `<td>%s</td><td>%d</td>`, html.EscapeString(summary.StartDate+" ~ "+summary.EndDate), summary.RecommendationCount)
+		renderAStockPerformanceMetrics(b, summary.SampleCount, summary.WinCount, summary.WinRate, summary.AverageReturn)
+		var t5 *model.AStockRecommendationPerformanceHorizon
+		for i := range summary.Horizons {
+			if summary.Horizons[i].Day == 5 {
+				t5 = &summary.Horizons[i]
+				break
+			}
+		}
+		renderAStockPerformanceT5(b, t5)
+		renderAStockPerformanceStatus(b, summary.RecommendationCover, summary.InsufficientSamples)
 	}
+	b.WriteString(`</table></div>`)
+	b.WriteString(`<h3>期限拆分</h3><div class="astock-scroll"><table class="astock-table"><tr><th>策略</th><th>期限</th><th>推荐数</th><th>成熟样本</th><th>胜数</th><th>胜率</th><th>平均收益</th><th>覆盖率</th><th>状态</th></tr>`)
+	for _, row := range strategies {
+		if !row.ok {
+			continue
+		}
+		summary := row.summary
+		horizons := summary.Horizons
+		if len(horizons) == 0 {
+			horizons = []model.AStockRecommendationPerformanceHorizon{{
+				Day: 1, RecommendationCount: summary.RecommendationCount, SampleCount: summary.SampleCount,
+				WinCount: summary.WinCount, WinRate: summary.WinRate, AverageReturn: summary.AverageReturn,
+				RecommendationCover: summary.RecommendationCover, InsufficientSamples: summary.InsufficientSamples,
+			}}
+		}
+		for _, h := range horizons {
+			fmt.Fprintf(b, `<tr><td>%s</td><td>T+%d</td><td>%d</td>`, html.EscapeString(row.label), h.Day, h.RecommendationCount)
+			renderAStockPerformanceMetrics(b, h.SampleCount, h.WinCount, h.WinRate, h.AverageReturn)
+			renderAStockPerformanceStatus(b, h.RecommendationCover, h.InsufficientSamples)
+		}
+	}
+	b.WriteString(`</table></div>`)
+	b.WriteString(`<h3>窗口拆分</h3><div class="astock-scroll"><table class="astock-table"><tr><th>策略</th><th>窗口</th><th>T+1 样本</th><th>T+1 胜数</th><th>T+1胜率</th><th>平均T+1</th><th>T+5 样本</th><th>T+5 胜率</th><th>平均T+5</th></tr>`)
+	for _, row := range strategies {
+		if !row.ok {
+			continue
+		}
+		for _, group := range row.summary.Groups {
+			if group.Dimension != "period" {
+				continue
+			}
+			fmt.Fprintf(b, `<tr><td>%s</td><td>%s</td>`, html.EscapeString(row.label), html.EscapeString(aStockPerformancePeriodLabel(group.Key)))
+			renderAStockPerformanceMetrics(b, group.SampleCount, group.WinCount, group.WinRate, group.AverageReturn)
+			renderAStockPerformanceT5(b, group.T5)
+			b.WriteString(`</tr>`)
+		}
+	}
+	b.WriteString(`</table></div></section>`)
+}
+
+func renderAStockPerformanceMetrics(b *strings.Builder, samples, wins int, rate, average float64) {
+	fmt.Fprintf(b, `<td>%d</td><td>%d</td>`, samples, wins)
+	renderAStockPerformanceReturns(b, samples, rate, average)
+}
+
+func renderAStockPerformanceT5(b *strings.Builder, h *model.AStockRecommendationPerformanceHorizon) {
+	if h == nil {
+		b.WriteString(`<td>--</td><td>--</td><td>--</td>`)
+		return
+	}
+	fmt.Fprintf(b, `<td>%d</td>`, h.SampleCount)
+	renderAStockPerformanceReturns(b, h.SampleCount, h.WinRate, h.AverageReturn)
+}
+
+func renderAStockPerformanceReturns(b *strings.Builder, samples int, rate, average float64) {
+	if samples == 0 {
+		b.WriteString(`<td>--</td><td>--</td>`)
+		return
+	}
+	fmt.Fprintf(b, `<td>%s</td><td><span class="%s">%s</span></td>`, formatAStockPerformanceRatio(rate), aStockPctClass(average), formatAStockPct(average))
+}
+
+func renderAStockPerformanceStatus(b *strings.Builder, cover float64, insufficient bool) {
+	status := "可观察"
+	if insufficient {
+		status = "样本不足"
+	}
+	fmt.Fprintf(b, `<td>%s</td><td>%s</td></tr>`, formatAStockPerformanceRatio(cover), status)
 }
 
 func formatAStockPerformanceRatio(value float64) string {

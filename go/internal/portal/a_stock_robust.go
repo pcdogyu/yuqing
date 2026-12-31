@@ -15,8 +15,8 @@ import (
 	"github.com/pcdogyu/yuqing/go/internal/model"
 )
 
-const aStockRobustLabel = "回调分层 v2"
-const aStockRobustStart = "2026-12-29"
+const aStockRobustLabel = model.AStockRobustV2Label
+const aStockRobustStart = model.AStockRobustV2Start
 
 func aStockRobustActive(date, period string) bool {
 	return date >= aStockRobustStart && (period == "morning" || period == "afternoon")
@@ -414,6 +414,7 @@ func aStockRobustPublish(ctx *aStockContext, m aStockRobustMarket, result aStock
 		r := scored[p.Code]
 		r.Rank = i + 1
 		r.EntryTime = entry
+		r.StrategyKey = model.AStockRobustV2Strategy
 		r.FundFlow5D = fmt.Sprintf("%.2f 万元", p.Flow5/10000)
 		r.Reason = fmt.Sprintf("%s · %s · 参考仓位 %.2f%% · 信号 %s · 5日回调 %.2f%% · 前5日净流入 %s · 板块上涨占比 %.1f%% · 板块 %+.2f%% · %s", aStockRobustLabel, labels[result.Branch], p.Weight*100, signal, p.Ret5, r.FundFlow5D, p.Breadth, p.Strength, defense)
 		if topic := ctx.robustTopicRecovery[p.Code]; topic != "" {

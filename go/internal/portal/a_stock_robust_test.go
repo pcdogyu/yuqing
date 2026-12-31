@@ -71,7 +71,7 @@ func TestRobustAuditAndReason(t *testing.T) {
 	result := aStockRobustResult{Branch: "trend", Selected: []aStockRobustPick{{r, .0125}}}
 	aStockRobustPublish(&ctx, aStockRobustMarket{}, result, "guarded")
 	rec := ctx.Recommendations[0]
-	if !strings.Contains(rec.Reason, "1.25%") || rec.Hotspot != "电子" || rec.EntryTime != "13:15" {
+	if rec.StrategyKey != model.AStockRobustV2Strategy || !strings.Contains(rec.Reason, "1.25%") || rec.Hotspot != "电子" || rec.EntryTime != "13:15" {
 		t.Fatal(rec)
 	}
 	saved := aStockRecommendationsToSelectionItems(ctx.Recommendations, ctx.Date, ctx.Period)

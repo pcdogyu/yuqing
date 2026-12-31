@@ -194,6 +194,12 @@ type AStockRecommendationShadowSnapshot struct {
 	AStockRecommendationSnapshot
 }
 
+const (
+	AStockRobustV2Strategy = "robust_v2"
+	AStockRobustV2Label    = "回调分层 v2"
+	AStockRobustV2Start    = "2026-12-29"
+)
+
 type AStockRecommendationPerformanceFilter struct {
 	StartDate string `json:"start_date"`
 	EndDate   string `json:"end_date"`
@@ -202,15 +208,16 @@ type AStockRecommendationPerformanceFilter struct {
 }
 
 type AStockRecommendationPerformanceGroup struct {
-	Dimension           string  `json:"dimension"`
-	Key                 string  `json:"key"`
-	RecommendationCount int     `json:"recommendation_count"`
-	SampleCount         int     `json:"sample_count"`
-	WinCount            int     `json:"win_count"`
-	WinRate             float64 `json:"win_rate"`
-	AverageReturn       float64 `json:"average_return"`
-	RecommendationCover float64 `json:"recommendation_cover"`
-	InsufficientSamples bool    `json:"insufficient_samples"`
+	T5                  *AStockRecommendationPerformanceHorizon `json:"t5,omitempty"`
+	Dimension           string                                  `json:"dimension"`
+	Key                 string                                  `json:"key"`
+	RecommendationCount int                                     `json:"recommendation_count"`
+	SampleCount         int                                     `json:"sample_count"`
+	WinCount            int                                     `json:"win_count"`
+	WinRate             float64                                 `json:"win_rate"`
+	AverageReturn       float64                                 `json:"average_return"`
+	RecommendationCover float64                                 `json:"recommendation_cover"`
+	InsufficientSamples bool                                    `json:"insufficient_samples"`
 }
 
 type AStockRecommendationPerformanceHorizon struct {

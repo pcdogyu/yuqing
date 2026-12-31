@@ -1194,6 +1194,57 @@ func TestAStockRecommendationPerformanceBuildsT1Metrics(t *testing.T) {
 	}
 }
 
+func TestAStockRecommendationPerformanceRobustV2(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	for _, snapshot := range []model.AStockRecommendationSnapshot{
+		{StrategyDate: "2026-12-28", Period: "morning", RecommendationsJSON: `[{"Code":"600007","StrategyKey":"robust_v2"}]`},
+		{StrategyDate: "2026-12-29", Period: "evening", RecommendationsJSON: `[{"Code":"600006","StrategyKey":"robust_v2"}]`},
+		{StrategyDate: "2026-12-29", Period: "morning", BacktestStatus: "已锁定推荐股票，已回测", RecommendationsJSON: `[
+            {"Code":"600001","Reason":"回调分层 v2 · 上行回调 · 信号 09:27"},
+            {"Code":"600002","StrategyKey":"robust_v2"},
+            {"Code":"600003","Reason":"回调分层 v20 · 其他策略"},
+            {"Code":"600004","StrategyKey":"other","Reason":"回调分层 v2 · 其他策略"}
+        ]`, BacktestsJSON: `[
+            {"Stock":"600002 B","Days":[{"Return":"+2%"},{},{},{},{"Return":"0%"}]},
+            {"Stock":"600001 A","Days":[{"Return":"--"},{},{},{},{"Return":"+4%"}]},
+            {"Stock":"600003 C","Days":[{"Return":"+10%"},{},{},{},{"Return":"+10%"}]}
+        ]`},
+		{StrategyDate: "2026-12-29", Period: "afternoon", RecommendationsJSON: `[{"Code":"600005","StrategyKey":"robust_v2"}]`,
+			BacktestsJSON: `[{"Stock":"600005 D","Days":[{"Return":"-1%"},{},{},{},{"Return":"--"}]}]`},
+	} {
+		if _, err := store.UpsertAStockRecommendationSnapshot(ctx, snapshot); err != nil {
+			t.Fatal(err)
+		}
+	}
+	filter := model.AStockRecommendationPerformanceFilter{StartDate: "2026-12-01", EndDate: "2026-12-29", Strategy: "robust_v2"}
+	result, err := store.BuildAStockRecommendationPerformance(ctx, filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RecommendationCount != 3 || result.SampleCount != 2 || result.AverageReturn != .5 || len(result.Horizons) != 5 {
+		t.Fatal(result)
+	}
+	h := result.Horizons[4]
+	if h.Day != 5 || h.SampleCount != 2 || h.WinCount != 1 || h.WinRate != .5 || h.AverageReturn != 2 {
+		t.Fatal(h)
+	}
+	periods := map[string]*model.AStockRecommendationPerformanceHorizon{}
+	for _, g := range result.Groups {
+		if g.Dimension == "period" {
+			periods[g.Key] = g.T5
+		}
+	}
+	if periods["morning"] == nil || periods["morning"].AverageReturn != 2 || periods["afternoon"] == nil || periods["afternoon"].SampleCount != 0 {
+		t.Fatal(periods)
+	}
+	filter.Strategy = "official"
+	official, err := store.BuildAStockRecommendationPerformance(ctx, filter)
+	if err != nil || official.RecommendationCount != 7 || official.Horizons[4].SampleCount != 3 {
+		t.Fatalf("official summary changed: %+v %v", official, err)
+	}
+}
+
 func TestAStockRecommendationPerformanceUsesShadowSnapshots(t *testing.T) {
 	store := newTestStore(t)
 	ctx := context.Background()

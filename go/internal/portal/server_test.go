@@ -2756,8 +2756,8 @@ func TestAStockBacktestPageGetUsesSnapshotOnly(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(requests) != 7 {
-		t.Fatalf("expected morning/afternoon/evening snapshots plus four performance requests, got %d: %v", len(requests), requests)
+	if len(requests) != 8 {
+		t.Fatalf("expected morning/afternoon/evening snapshots plus five performance requests, got %d: %v", len(requests), requests)
 	}
 	periodHits := map[string]int{}
 	performanceHits := 0
@@ -2778,8 +2778,52 @@ func TestAStockBacktestPageGetUsesSnapshotOnly(t *testing.T) {
 	if periodHits["morning"] != 1 || periodHits["afternoon"] != 1 || periodHits["evening"] != 1 {
 		t.Fatalf("expected one morning, afternoon, and evening snapshot request, got %v from %v", periodHits, requests)
 	}
-	if performanceHits != 4 {
+	if performanceHits != 5 {
 		t.Fatalf("expected official and shadow performance requests, got %d from %v", performanceHits, requests)
+	}
+}
+
+func TestAStockBacktestPageRobustAndT5(t *testing.T) {
+	content := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/a-stock/recommendations" {
+			writeEnvelope(w, http.StatusOK, "ok", model.AStockRecommendationSnapshot{})
+			return
+		}
+		if r.URL.Path != "/api/v1/a-stock/recommendation-performance" {
+			http.NotFound(w, r)
+			return
+		}
+		q := r.URL.Query()
+		summary := model.AStockRecommendationPerformanceSummary{Strategy: q.Get("strategy"), StartDate: q.Get("start"), EndDate: q.Get("end")}
+		if summary.Strategy == "robust_v2" && q.Get("period") == "all" {
+			summary.RecommendationCount, summary.SampleCount, summary.WinCount = 4, 4, 3
+			summary.WinRate, summary.AverageReturn = .75, 1.5
+			summary.Horizons = []model.AStockRecommendationPerformanceHorizon{
+				{Day: 5, SampleCount: 2, WinCount: 1, WinRate: .5, AverageReturn: -2.25},
+				{Day: 1, SampleCount: 4, WinCount: 3, WinRate: .75, AverageReturn: 1.5},
+			}
+			summary.Groups = []model.AStockRecommendationPerformanceGroup{
+				{Dimension: "period", Key: "morning", T5: &model.AStockRecommendationPerformanceHorizon{Day: 5, SampleCount: 1, WinCount: 1, WinRate: 1, AverageReturn: 3}},
+				{Dimension: "period", Key: "afternoon", T5: &model.AStockRecommendationPerformanceHorizon{Day: 5}},
+			}
+		}
+		writeEnvelope(w, http.StatusOK, "ok", summary)
+	}))
+	defer content.Close()
+	srv := NewServer(config.Config{ContentURL: content.URL})
+	rr := httptest.NewRecorder()
+	srv.handleAStockBacktestPage(rr, httptest.NewRequest(http.MethodGet, "/a-stock/backtest?date=2026-12-29&period=morning", nil), map[string]any{"id": 1})
+	body := rr.Body.String()
+	for _, want := range []string{
+		`<th>T+5 胜率</th><th>平均T+5</th>`,
+		`<td>回调分层 v2</td><td>2026-09-30 ~ 2026-12-29</td><td>4</td><td>4</td><td>3</td><td>75.00%</td><td><span class="astock-up">+1.50%</span></td><td>2</td><td>50.00%</td><td><span class="astock-down">-2.25%</span>`,
+		`<td>回调分层 v2</td><td>T+5</td>`,
+		`<td>回调分层 v2</td><td>上午推荐</td><td>0</td><td>0</td><td>--</td><td>--</td><td>1</td><td>100.00%</td><td><span class="astock-up">+3.00%</span>`,
+		`<td>回调分层 v2</td><td>下午推荐</td><td>0</td><td>0</td><td>--</td><td>--</td><td>0</td><td>--</td><td>--</td>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing performance cells %s", want)
+		}
 	}
 }
 
