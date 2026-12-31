@@ -322,6 +322,32 @@ ON CONFLICT(trade_date, indicator, source_type, code) DO UPDATE SET
 	return result, err
 }
 
+// Load the same prior date and rank order as the paginated flow view, in one
+// statement. Never silently roll back another day if its five-day data is absent.
+func (s *Store) AStockOpeningReference(ctx context.Context, day string) (model.AStockOpeningReference, error) {
+	result := model.AStockOpeningReference{Date: day, Items: []model.AStockOpeningSymbol{}}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT trade_date, code, name FROM a_stock_stock_fund_flows
+WHERE trade_date = (SELECT trade_date FROM a_stock_stock_fund_flows
+                    WHERE trade_date < ? ORDER BY trade_date DESC LIMIT 1)
+  AND indicator = '5日'
+ORDER BY rank ASC, main_net_inflow DESC, code ASC
+LIMIT 7001`, day)
+	if err != nil {
+		return result, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var item model.AStockOpeningSymbol
+		if err := rows.Scan(&result.ReferenceDate, &item.Code, &item.Name); err != nil {
+			return result, err
+		}
+		result.Items = append(result.Items, item)
+	}
+	result.Total = len(result.Items)
+	return result, rows.Err()
+}
+
 func (s *Store) ListAStockStockFundFlows(ctx context.Context, filter model.AStockStockFundFlowFilter) (model.AStockStockFundFlowListResult, error) {
 	filter.Page = max(filter.Page, 1)
 	filter.PageSize = max(filter.PageSize, 1)

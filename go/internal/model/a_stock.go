@@ -53,6 +53,18 @@ type AStockAuctionUpsertResult struct {
 	Total       int    `json:"total"`
 }
 
+type AStockOpeningSymbol struct {
+	Code string `json:"code"`
+	Name string `json:"name"`
+}
+
+type AStockOpeningReference struct {
+	Date          string                `json:"date"`
+	ReferenceDate string                `json:"reference_date"`
+	Items         []AStockOpeningSymbol `json:"items"`
+	Total         int                   `json:"total"`
+}
+
 type AStockCodeName struct {
 	Code      string    `json:"code"`
 	Name      string    `json:"name"`

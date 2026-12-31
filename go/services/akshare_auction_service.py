@@ -26,14 +26,17 @@ import datetime as dt
 import gzip
 import hashlib
 import html
+import http.client
 import json
 import math
 import os
+import random
 import re
 import sys
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
@@ -1013,6 +1016,63 @@ def opening_symbols(cache_dir: Path, day: str, limit: int) -> list[dict[str, str
 
 
 def warm_opening_symbols(cache_dir: Path, day: str, deadline: float) -> str:
+    """One consistent snapshot, with bounded backoff inside the pre-match budget."""
+    base = os.getenv("YUQING_CONTENT_URL", "http://127.0.0.1:8082").rstrip("/")
+    url = base + "/api/v1/a-stock/opening-reference?" + urllib.parse.urlencode({"date": day})
+    started = time.monotonic()
+    with _trading_day_cache_lock:
+        dates = _trading_day_cache.get("dates") or []
+        prior = max((d for d in dates if d < day), default="") if day in dates else ""
+    attempts = 10
+    for attempt in range(attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.1:
+            raise TimeoutError("opening reference deadline")
+        try:
+            with urllib.request.urlopen(url, timeout=min(8, remaining)) as response:
+                data = json.load(response)["data"]
+            date = data["reference_date"]
+            if (data["date"] != day or dt.date.fromisoformat(date).isoformat() != date
+                    or date >= day or (prior and prior != date)):
+                raise ValueError("wrong reference date")
+            rows = data["items"]
+            if not isinstance(rows, list) or not OPENING_MIN_UNIVERSE <= len(rows) <= 7000 or len(rows) != data["total"]:
+                raise ValueError("incomplete reference")
+            names = {}
+            for row in rows:
+                code, name = row["code"], row["name"]
+                if (not re.fullmatch(r"[0-9]{6}", code) or code in names
+                        or not isinstance(name, str) or not has_resolved_stock_name(code, name)):
+                    raise ValueError("invalid reference row")
+                names[code] = {"code": code, "name": name}
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code == 404:
+                # Only an older content server needs the expensive paged API.
+                return _legacy_opening_symbols(cache_dir, day, deadline)
+            if exc.code not in (408, 429, 500, 502, 503, 504):
+                raise
+            reason = f"HTTP {exc.code}"
+        except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError) as exc:
+            reason = str(exc) if type(exc) is ValueError else type(exc).__name__
+        else:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("late opening reference")
+            write_cache(cache_dir / "universe", day, {"code_names": list(names.values()), "reference_date": date})
+            print(f"opening reference day={day} prior={date} count={len(names)} "
+                  f"attempt={attempt+1} elapsed={time.monotonic()-started:.3f}s", flush=True)
+            return date
+        # A quick 503 should not exhaust all retries while the 09:20 batch is busy.
+        wait = min(12, 0.5 * 2**attempt) * random.uniform(0.8, 1.2)
+        left = deadline - time.monotonic()
+        if attempt+1 == attempts or left <= 0.5:
+            raise RuntimeError(f"opening reference attempt {attempt+1}: {reason}")
+        wait = min(wait, left / 2)
+        print(f"opening reference day={day} attempt={attempt+1} error={reason} retry_in={wait:.2f}s", flush=True)
+        time.sleep(wait)
+
+
+def _legacy_opening_symbols(cache_dir: Path, day: str, deadline: float) -> str:
     # The strategy already requires the prior session's five-day flow universe.
     # Supplement the cached symbols without taking prices from this reference.
     base = os.getenv("YUQING_CONTENT_URL", "http://127.0.0.1:8082").rstrip("/")
@@ -3019,7 +3079,8 @@ class AuctionService:
     def health(self) -> dict[str, Any]:
         try:
             load_akshare()
-            return {"status": "ok", "akshare": "ok", "auction_collector": "opening-multi-v2"}
+            return {"status": "ok", "akshare": "ok", "auction_collector": "opening-multi-v2",
+                    "opening_reference": "single-query-v1"}
         except Exception as exc:
             return {"status": "degraded", "akshare": "missing", "error": str(exc)}
 

@@ -1086,6 +1086,49 @@ func TestStockInstitutionHoldingAPIUpsertsListsAndSummarizes(t *testing.T) {
 	}
 }
 
+func TestOpeningReferenceUsesPriorFlowOrderAndNoPagination(t *testing.T) {
+	store := newContentSearchTestStore(t)
+	router := NewService(config.Config{}, store).Router()
+	ctx := context.Background()
+	var rows []model.AStockStockFundFlow
+	for i := 0; i < 502; i++ {
+		rows = append(rows, model.AStockStockFundFlow{
+			Code: fmt.Sprint(600000 + i), Name: fmt.Sprintf("测试%d", i), Rank: 1,
+			Indicator: "5日", MainNetInflow: float64(i / 2),
+		})
+	}
+	for _, day := range []string{"2026-12-25", "2026-12-28"} {
+		if _, err := store.UpsertAStockStockFundFlows(ctx, day, rows, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func(day string, status int) model.AStockOpeningReference {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, httptest.NewRequest("GET", "/api/v1/a-stock/opening-reference?date="+day, nil))
+		if rr.Code != status || strings.Contains(rr.Body.String(), "raw_payload") {
+			t.Fatalf("day %s status %d", day, rr.Code)
+		}
+		var result struct{ Data model.AStockOpeningReference }
+		if err := json.Unmarshal(rr.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result.Data
+	}
+	get("bad", 400)
+	get("2026-12-25", 503)
+	ref := get("2026-12-28", 200)
+	if ref.ReferenceDate != "2026-12-25" || ref.Date != "2026-12-28" || len(ref.Items) != 502 || ref.Total != 502 ||
+		ref.Items[0].Code != "600500" || ref.Items[1].Name != "测试501" || ref.Items[501].Code != "600001" {
+		t.Fatal(ref.ReferenceDate, ref.Total)
+	}
+	rows[0].Indicator = "今日"
+	if _, err := store.UpsertAStockStockFundFlows(ctx, "2026-12-29", rows[:1], true); err != nil {
+		t.Fatal(err)
+	}
+	get("2026-12-30", 503)
+}
+
 func TestAStockSectorFundFlowAPIUpsertsAndLists(t *testing.T) {
 	store := newContentSearchTestStore(t)
 	svc := NewService(config.Config{}, store)

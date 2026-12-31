@@ -18,6 +18,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-resty/resty/v2"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/pcdogyu/yuqing/go/internal/apiutil"
 	"github.com/pcdogyu/yuqing/go/internal/astockcode"
@@ -133,6 +134,7 @@ type Store interface {
 	UpsertAStockStockFundFlows(rctx context.Context, tradeDate string, items []model.AStockStockFundFlow, replace bool) (model.AStockStockFundFlowUpsertResult, error)
 	UpsertAStockStockFundFlowSourceRows(rctx context.Context, tradeDate string, items []model.AStockStockFundFlow, replace bool) (model.AStockStockFundFlowUpsertResult, error)
 	ListAStockStockFundFlows(rctx context.Context, filter model.AStockStockFundFlowFilter) (model.AStockStockFundFlowListResult, error)
+	AStockOpeningReference(context.Context, string) (model.AStockOpeningReference, error)
 	ListAStockStockFundFlowTrend(rctx context.Context, filter model.AStockFundFlowTrendFilter) (model.AStockStockFundFlowTrendResult, error)
 	UpsertAStockMargins(rctx context.Context, tradeDate string, summaries []model.AStockMarginSummary, details []model.AStockMarginDetail, replace bool) (model.AStockMarginUpsertResult, error)
 	ListAStockMargins(rctx context.Context, filter model.AStockMarginFilter) (model.AStockMarginListResult, error)
@@ -152,9 +154,10 @@ type Store interface {
 }
 
 type Service struct {
-	cfg    config.Config
-	store  Store
-	client *resty.Client
+	openingReads singleflight.Group
+	cfg          config.Config
+	store        Store
+	client       *resty.Client
 }
 
 func NewService(cfg config.Config, store Store) *Service {
@@ -239,6 +242,7 @@ func (s *Service) Routes(r chi.Router) {
 	r.Post("/api/v1/internal/a-stock/sector-constituents", s.handleUpsertAStockSectorConstituents)
 	r.Get("/api/v1/a-stock/sector-fund-flow-trend", s.handleListAStockSectorFundFlowTrend)
 	r.Get("/api/v1/a-stock/stock-fund-flows", s.handleListAStockStockFundFlows)
+	r.Get("/api/v1/a-stock/opening-reference", s.handleOpeningReference)
 	r.Get("/api/v1/a-stock/stock-fund-flow-trend", s.handleListAStockStockFundFlowTrend)
 	r.Post("/api/v1/internal/a-stock/stock-fund-flows", s.handleUpsertAStockStockFundFlows)
 	r.Post("/api/v1/internal/a-stock/stock-fund-flow-sources", s.handleUpsertAStockStockFundFlowSourceRows)
@@ -2228,6 +2232,36 @@ func normalizeAStockSectorFundFlow(item model.AStockSectorFundFlow, date string,
 		item.UpdatedAt = now
 	}
 	return item
+}
+
+func (s *Service) handleOpeningReference(w http.ResponseWriter, r *http.Request) {
+	day := r.URL.Query().Get("date")
+	if _, err := time.Parse(time.DateOnly, day); err != nil {
+		apiutil.WriteJSON(w, http.StatusBadRequest, "invalid date", nil)
+		return
+	}
+	// Coalesce concurrent calls only. A disconnected caller must not cancel
+	// another caller's read. Bound pool wait and SQL execution together.
+	done := s.openingReads.DoChan(day, func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 6*time.Second)
+		defer cancel()
+		return s.store.AStockOpeningReference(ctx, day)
+	})
+	select {
+	case <-r.Context().Done():
+		return
+	case res := <-done:
+		if res.Err != nil {
+			apiutil.WriteJSON(w, http.StatusServiceUnavailable, "opening reference unavailable", nil)
+			return
+		}
+		ref := res.Val.(model.AStockOpeningReference)
+		if ref.Total < 1 || ref.Total > 7000 {
+			apiutil.WriteJSON(w, http.StatusServiceUnavailable, "opening reference incomplete", nil)
+			return
+		}
+		apiutil.WriteJSON(w, http.StatusOK, "ok", ref)
+	}
 }
 
 func (s *Service) handleListAStockStockFundFlows(w http.ResponseWriter, r *http.Request) {

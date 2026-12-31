@@ -93,6 +93,41 @@ class OpeningCollectionTest(unittest.TestCase):
     now = dt.datetime(2026, 12, 29, 9, 25, 10, tzinfo=service.SHANGHAI)
     names = [{"code": str(600000 + i), "name": f"测试{i}"} for i in range(6)]
 
+    def reference(self, rows=None, prior="2026-12-28", total=6):
+        return io.BytesIO(json.dumps({"data": {"date": self.day, "reference_date": prior, "total": total,
+                                             "items": self.names if rows is None else rows}}).encode())
+
+    def test_reference_retries_transient_errors_without_pagination(self):
+        unavailable = service.urllib.error.HTTPError("", 503, "", {}, None)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(service, "OPENING_MIN_UNIVERSE", 6), \
+                patch.object(service.time, "sleep") as sleep, patch.object(
+                service.urllib.request, "urlopen", side_effect=[TimeoutError(), unavailable, self.reference()]) as pull:
+            self.assertEqual(service.warm_opening_symbols(Path(tmp), self.day, time.monotonic()+70), "2026-12-28")
+            self.assertEqual(sleep.call_count, 2)
+            self.assertEqual(pull.call_count, 3)
+            for call in pull.call_args_list:
+                self.assertIn("/opening-reference?date="+self.day, call.args[0])
+                self.assertLessEqual(call.kwargs["timeout"], 8)
+            self.assertEqual(service.read_cache(Path(tmp)/"universe", self.day)["code_names"], self.names)
+
+    def test_invalid_or_late_reference_never_overwrites_cache(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(service, "OPENING_MIN_UNIVERSE", 6), \
+                patch.object(service.time, "sleep"), patch.dict(service._trading_day_cache, {"dates": ["2026-12-28", self.day]}):
+            folder = Path(tmp)
+            service.write_cache(folder/"universe", self.day, {"original": True})
+            for invalid in [lambda: self.reference(self.names[:-1]), lambda: self.reference(prior=self.day),
+                            lambda: self.reference(prior="2026-12-25"), lambda: self.reference(self.names[:3]*2),
+                            lambda: self.reference(self.names[:1], total=1)]:
+                with patch.object(service.urllib.request, "urlopen", side_effect=lambda *a, **kw: invalid()) as pull:
+                    with self.assertRaises(RuntimeError):
+                        service.warm_opening_symbols(folder, self.day, time.monotonic()+70)
+                    self.assertEqual(pull.call_count, 10)
+            with patch.object(service.time, "monotonic", side_effect=[0, 0, 2]), \
+                    patch.object(service.urllib.request, "urlopen", return_value=self.reference()):
+                with self.assertRaises(TimeoutError):
+                    service.warm_opening_symbols(folder, self.day, 1)
+            self.assertEqual(service.read_cache(folder/"universe", self.day), {"original": True})
+
     def test_symbol_refresh_pins_prior_day_and_retries_only_failed_page(self):
         prior = "2026-12-28"
         rows = [{"code": str(600000 + i), "name": f"股票{i}"} for i in range(501)]
@@ -101,17 +136,18 @@ class OpeningCollectionTest(unittest.TestCase):
                                 "page": page, "total": len(rows), "items": data}}).encode())
         with tempfile.TemporaryDirectory() as tmp, patch.object(service.time, "sleep"):
             folder = Path(tmp)
-            responses = [reply(self.day, 1, []), reply(prior, 1, rows[:500]), TimeoutError(), reply(prior, 2, rows[500:])]
+            responses = [service.urllib.error.HTTPError("", 404, "", {}, None), reply(self.day, 1, []),
+                         reply(prior, 1, rows[:500]), TimeoutError(), reply(prior, 2, rows[500:])]
             with patch.object(service.urllib.request, "urlopen", side_effect=responses) as pull:
                 self.assertEqual(service.warm_opening_symbols(folder, self.day, time.monotonic()+70), prior)
-                self.assertEqual(pull.call_count, 4)
+                self.assertEqual(pull.call_count, 5)
                 self.assertEqual(pull.call_args_list[-2], pull.call_args_list[-1])
                 self.assertIn("date=" + prior, pull.call_args.args[0])
             self.assertEqual(len(service.opening_symbols(folder, self.day, 0)), 501)
             with patch.object(service.urllib.request, "urlopen", side_effect=[
                     reply(prior, 1, rows[:500]), reply(prior, 2, rows[:1])]):
                 with self.assertRaises(ValueError):
-                    service.warm_opening_symbols(folder, self.day, time.monotonic()+70)
+                    service._legacy_opening_symbols(folder, self.day, time.monotonic()+70)
             self.assertEqual(len(service.opening_symbols(folder, "2026-12-30", 0)), 501)
 
     def test_no_match_before_0925_requires_successful_reference(self):
