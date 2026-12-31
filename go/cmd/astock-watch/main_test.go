@@ -205,8 +205,23 @@ func TestTopicConsensus(t *testing.T) {
 type fakeTransport func(*http.Request) any
 
 func (f fakeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	raw, _ := json.Marshal(map[string]any{"data": f(r)})
+	result := f(r)
+	if r.URL.Path != "/healthz" {
+		result = map[string]any{"data": result}
+	}
+	raw, _ := json.Marshal(result)
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
+}
+func TestAdapterHealthWithoutDataEnvelope(t *testing.T) {
+	h := map[string]string{"status": "ok", "opening_reference": "single-query-v1"}
+	stub(t, func(*http.Request) any { return h })
+	if err := checkAdapter(); err != nil {
+		t.Fatal(err)
+	}
+	h["status"] = "degraded"
+	if checkAdapter() == nil {
+		t.Fatal("unhealthy adapter accepted")
+	}
 }
 func stub(t *testing.T, f fakeTransport) {
 	old := client.Transport

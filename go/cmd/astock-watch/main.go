@@ -75,6 +75,9 @@ func request(port int, path string, body *model.TaskRun, out any) error {
 		_, err = io.Copy(io.Discard, res.Body)
 		return err
 	}
+	if path == "/healthz" {
+		return json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(out)
+	}
 	var wrapper struct{ Data json.RawMessage }
 	if err = json.NewDecoder(io.LimitReader(res.Body, 32<<20)).Decode(&wrapper); err != nil {
 		return err
@@ -835,13 +838,27 @@ func (w *watch) due() {
 	}
 }
 
+func checkAdapter() error {
+	var h struct {
+		Status    string
+		Reference string `json:"opening_reference"`
+	}
+	if err := request(8087, "/healthz", nil, &h); err != nil {
+		return err
+	}
+	if h.Status != "ok" || h.Reference != "single-query-v1" {
+		return errors.New("opening reference adapter unavailable")
+	}
+	return nil
+}
+
 func (w *watch) probe() error {
 	if w.python != "" {
-		var h struct {
-			Reference string `json:"opening_reference"`
+		if _, err := os.Stat(w.python); err != nil {
+			return err
 		}
-		if _, err := os.Stat(w.python); err != nil || request(8087, "/healthz", nil, &h) != nil || h.Reference != "single-query-v1" {
-			return errors.New("opening reference adapter unavailable")
+		if err := checkAdapter(); err != nil {
+			return err
 		}
 	}
 	for name, port := range services {
