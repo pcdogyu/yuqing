@@ -54,6 +54,55 @@ type symbolFile struct {
 	Names         []struct{ Code, Name string } `json:"code_names"`
 }
 
+// Validate the actual 09:25 input, not just yesterday's symbols and totals.
+func (w *watch) verifyCapture(codes map[string]bool, valid int) (bool, string) {
+	raw, err := os.ReadFile(filepath.Join("data", "akshare-cache", "a-stock-auction", w.day+".json"))
+	if err != nil {
+		return false, "当日采集文件不可读"
+	}
+	return w.matchCapture(raw, codes, valid)
+}
+
+func (w *watch) matchCapture(raw []byte, codes map[string]bool, valid int) (bool, string) {
+	var capture struct {
+		Date       string
+		Fetched    time.Time               `json:"fetched_at"`
+		Names      []struct{ Code string } `json:"code_names"`
+		Items      []struct{ Code string }
+		Collection map[string]int
+	}
+	if json.Unmarshal(raw, &capture) != nil || capture.Date != w.day ||
+		capture.Fetched.Before(w.at("09:25:00")) || !capture.Fetched.Before(w.signal) {
+		return false, "缺少当日 09:25 原始采集文件，不能用其他时段代替"
+	}
+	all := make(map[string]bool, len(capture.Names))
+	for _, r := range capture.Names {
+		all[r.Code] = true
+	}
+	seen := make(map[string]bool, len(capture.Items))
+	mismatch := 0
+	for _, r := range capture.Items {
+		if !codes[r.Code] || !all[r.Code] || seen[r.Code] {
+			mismatch++
+		}
+		seen[r.Code] = true
+	}
+	for code := range codes {
+		if !seen[code] {
+			mismatch++
+		}
+	}
+	stats := capture.Collection
+	for _, k := range []string{"valid", "universe", "missing", "inactive"} {
+		if _, ok := stats[k]; !ok {
+			return false, "采集统计缺失 " + k
+		}
+	}
+	pass := len(all) == len(capture.Names) && len(all) >= 5000 && len(all) == stats["universe"] &&
+		stats["missing"] == 0 && valid == stats["valid"] && len(all) == len(seen)+stats["inactive"] && mismatch == 0
+	return pass, fmt.Sprintf("当日清单 %d，非交易 %d，未解析 %d，原始明细与入库代码差异 %d", len(all), stats["inactive"], stats["missing"], mismatch)
+}
+
 func readSymbols(path string) (symbolFile, time.Time, bool) {
 	var list symbolFile
 	info, err := os.Stat(path)
@@ -91,7 +140,7 @@ func (w *watch) checkList(now time.Time) {
 		w.issue("reference-calendar", "无法校验股票清单的前一交易日")
 		return
 	}
-	failed := !timely || list.ReferenceDate != d.Previous
+	failed := !timely || list.ReferenceDate != d.Previous || (w.python != "" && (len(list.Names) < 5000 || len(list.Names) > 7000))
 	w.note("reference", fmt.Sprintf("09:20 股票清单刷新，参考日 %s，应为 %s，共 %d 条，文件时间 %s", list.ReferenceDate, d.Previous, len(list.Names), modified.In(sh).Format("2006-01-02 15:04:05")), failed)
 	if !failed {
 		return

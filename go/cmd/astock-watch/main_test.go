@@ -74,6 +74,60 @@ func TestTimeoutStillCountsAsObserved(t *testing.T) {
 	}
 }
 
+func TestOpeningAttemptsAndRecoveryWindow(t *testing.T) {
+	w := newWatch("2027-01-04", "morning", "")
+	w.python = "python.exe"
+	w.openingLog("opening reference day=2026-12-31 prior=2026-12-30 count=5017 attempt=1 elapsed=0.3s\n")
+	if w.has("reference-performance") {
+		t.Fatal("wrong day")
+	}
+	log := "opening reference day=2027-01-04 attempt=1 error=TimeoutError retry_in=0.50s\r\n" +
+		"opening reference day=2027-01-04 prior=2026-12-31 count=5017 attempt=2 elapsed=8.744s\r\n"
+	w.openingLog(log)
+	w.openingLog(log)
+	if w.Errors != 1 || !strings.Contains(w.Seen["reference-performance"], "8.744") || !strings.Contains(w.Seen["reference-retry"], "TimeoutError") {
+		t.Fatal(w.Seen)
+	}
+	if w.canRepairReference(w.at("09:21:59")) || !w.canRepairReference(w.at("09:22:00")) || w.canRepairReference(w.at("09:23:40")) || w.canRepairReference(w.at("09:25:00")) {
+		t.Fatal("recovery window")
+	}
+	w.note("repair-reference", "started", true)
+	if w.canRepairReference(w.at("09:22:01")) {
+		t.Fatal("duplicate repair")
+	}
+}
+
+func TestCaptureMismatchEvenWhenCountsAgree(t *testing.T) {
+	w := newWatch("2027-01-04", "morning", "")
+	names := make([]map[string]string, 5000)
+	codes := map[string]bool{}
+	for i := range names {
+		code := fmt.Sprint(600000 + i)
+		names[i] = map[string]string{"code": code}
+		if i != 4999 {
+			codes[code] = true
+		}
+	}
+	body := map[string]any{"date": w.day, "fetched_at": w.at("09:25:05"), "code_names": names, "items": names[:4999], "collection": map[string]int{"universe": 5000, "valid": 4999, "inactive": 1, "missing": 0}}
+	raw, _ := json.Marshal(body)
+	if ok, msg := w.matchCapture(raw, codes, 4999); !ok {
+		t.Fatal(msg)
+	}
+	delete(codes, "600000")
+	codes["604999"] = true
+	if ok, _ := w.matchCapture(raw, codes, 4999); ok {
+		t.Fatal("replaced symbol")
+	}
+}
+
+func TestMissingNewsDoesNotPassAsPause(t *testing.T) {
+	w := newWatch("2027-01-04", "afternoon", "")
+	w.review("回调分层 v2 · 暂停 · 新闻复核分页不完整，第 1 页", nil)
+	if w.Errors != 1 || !strings.Contains(w.Seen["review"], "新闻复核") {
+		t.Fatal(w.Seen)
+	}
+}
+
 func TestBootScope(t *testing.T) {
 	w := newWatch("2026-12-29", "boot", "")
 	start, end := w.at("00:00:00"), w.at("13:45:00")

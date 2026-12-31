@@ -92,6 +92,9 @@ type watch struct {
 	Errors                                int
 	runs                                  []model.TaskRun
 	bad                                   map[string]int
+	python                                string
+	load                                  cpuSample
+	peakCPU                               float64
 }
 
 func newWatch(day, period, dir string) *watch {
@@ -329,6 +332,11 @@ func (w *watch) checkAuction(page model.AStockAuctionListResult, ref map[string]
 		coverage = counts["missing"] == 0 && counts["valid"] == valid && counts["universe"] == len(codes)+counts["inactive"] && len(missing) <= counts["inactive"]
 		info = fmt.Sprintf("采集清单 %d，非交易标记 %d，未解析 %d，按总数核对", counts["universe"], counts["inactive"], counts["missing"])
 	}
+	if w.python != "" {
+		ok, detail := w.verifyCapture(codes, valid)
+		coverage = ok && (counts == nil || coverage)
+		info += "，" + detail
+	}
 	warning := page.Date != w.day || page.CaptureSlot != "0925" || page.Total != len(page.Items) || len(ref) == 0 || !coverage || duplicate > 0 || late > 0 || valid == 0 || valid*10 < len(codes)*8
 	return fmt.Sprintf("总数 %d，唯一 %d，有效 %d，无有效价量 %d，重复 %d，错档或超时 %d，%s，最后入库 %s，来源 %v", page.Total, len(codes), valid, invalid, duplicate, late, info, stamp(last), source), warning
 }
@@ -462,6 +470,10 @@ type pick struct{ Code, Hotspot, Reason, EntryTime string }
 
 func (w *watch) review(status string, picks []pick) {
 	if w.has("review") {
+		return
+	}
+	if strings.Contains(status, "新闻复核") && !counts.MatchString(status) {
+		w.note("review", "新闻复核未完成，不能视为正常空仓，请检查新闻分页。未自动重发推荐", true)
 		return
 	}
 	m := counts.FindStringSubmatch(status)
@@ -698,6 +710,9 @@ func (w *watch) checkJobs() error {
 		expected = map[string]string{"a-stock-afternoon-recommendation-preview": "0 57 12 ", "a-stock-afternoon-recommendation": "15 15 13 ", "a-stock-afternoon-open-refresh": "0 35 13 ", "a-stock-midday-news-crawl": "0 2 13 "}
 	}
 	for _, j := range jobs {
+		if w.period == "morning" && j.Name == "a-stock-auction-crawl" && !strings.Contains(j.Cron, "0 20 9 ") {
+			return errors.New("缺少 09:20 清单刷新计划")
+		}
 		if part, ok := expected[j.Name]; ok && j.Enabled && strings.Contains(j.Cron, part) {
 			delete(expected, j.Name)
 		}
@@ -737,6 +752,10 @@ func (w *watch) run() {
 			break
 		}
 		fast := !now.Before(w.signal.Add(-2*time.Minute)) && now.Before(w.signal.Add(3*time.Minute))
+		if w.period == "morning" && !now.Before(w.at("09:19:40")) && now.Before(w.at("09:25:00")) {
+			fast = true
+			w.sampleCPU()
+		}
 		if !now.Before(nextHealth) {
 			w.health(services)
 			w.flush()
@@ -750,9 +769,12 @@ func (w *watch) run() {
 				w.note("calendar", err.Error(), true)
 			}
 			if err := w.checkJobs(); err != nil {
-				w.note("schedule", err.Error(), true)
+				w.issue("schedule", err.Error())
+				nextConfig = now.Add(10 * time.Second)
+			} else {
+				w.bad["schedule"] = 0
+				nextConfig = now.Add(5 * time.Minute)
 			}
-			nextConfig = now.Add(5 * time.Minute)
 		}
 		if !now.Before(nextBusiness) {
 			if w.period == "morning" {
@@ -770,6 +792,7 @@ func (w *watch) run() {
 		if !now.Before(nextLog) {
 			w.tasks(now)
 			w.checkList(now)
+			w.trackOpening(now)
 			w.deadlines(now)
 			nextLog = now.Add(25 * time.Second)
 			if fast {
@@ -796,6 +819,9 @@ func (w *watch) due() {
 	keys := []string{"pool", "snapshot", "trigger", "generate", "popup"}
 	if w.period == "morning" {
 		keys = append(keys, "capture", "auction-cutoff", "warmup", "pre-match", "reference")
+		if w.python != "" {
+			keys = append(keys, "reference-performance")
+		}
 	} else {
 		keys = append(keys, "preopen", "news")
 	}
@@ -810,6 +836,14 @@ func (w *watch) due() {
 }
 
 func (w *watch) probe() error {
+	if w.python != "" {
+		var h struct {
+			Reference string `json:"opening_reference"`
+		}
+		if _, err := os.Stat(w.python); err != nil || request(8087, "/healthz", nil, &h) != nil || h.Reference != "single-query-v1" {
+			return errors.New("opening reference adapter unavailable")
+		}
+	}
 	for name, port := range services {
 		if request(port, "/healthz", nil, nil) != nil {
 			return fmt.Errorf("health %s", name)
@@ -838,11 +872,13 @@ func main() {
 	period := flag.String("period", "", "morning, afternoon or boot")
 	dir := flag.String("dir", "", "state directory")
 	review := flag.Bool("review-morning", false, "read completed morning evidence only")
+	python := flag.String("reference-python", "", "approved adapter interpreter for pre-match recovery")
 	flag.Parse()
 	if _, err := time.Parse("2006-01-02", *day); err != nil || (*period != "morning" && *period != "afternoon" && *period != "boot") || *dir == "" {
 		os.Exit(2)
 	}
 	w := newWatch(*day, *period, *dir)
+	w.python = *python
 	now := time.Now().In(sh)
 	if *period == "boot" && !w.bootWindow(now) {
 		return

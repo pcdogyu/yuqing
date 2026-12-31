@@ -7,6 +7,7 @@ param(
  [Parameter(Mandatory)][string]$GoRoot,
  [switch]$Probe,
  [switch]$RestoreOnBoot,
+ [switch]$PreMigratedContent,
  [string]$PythonPath
 )
 $ErrorActionPreference="Stop"
@@ -25,8 +26,10 @@ try {
   if($now.ToString("yyyy-MM-dd") -ne $Day -or $stamp -ge '13:45:00'){exit 0}
   if(!$regular){
    if(!$RestoreOnBoot){exit 0}
-   $boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime
-   if(!$boot -or $boot.Date -ne $now.Date -or $now -lt $boot -or $now -gt $boot.AddMinutes(15)){exit 0}
+   if($stamp -lt '09:04:00' -or $stamp -ge '09:10:00'){
+    $boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+    if(!$boot -or $boot.Date -ne $now.Date -or $now -lt $boot -or $now -gt $boot.AddMinutes(15)){exit 0}
+   }
   }
  }
  if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $Digest){throw 'binary changed'}
@@ -39,6 +42,7 @@ try {
  $env:YUQING_GATEWAY_ADDR=':8079'
  $env:YUQING_GATEWAY_URL='http://127.0.0.1:8079'
  $env:YUQING_DB_CONFIG_PATH=Join-Path $GoRoot 'data\database-config.json'
+ if($PreMigratedContent -and $Service -eq 'content-service'){$env:YUQING_POSTGRES_PREMIGRATED='1'}
  $env:YUQING_SCHEDULER_URL='http://127.0.0.1:8086'
  $env:YUQING_ASTOCK_AUCTION_URL='http://127.0.0.1:8087'
  $env:YUQING_ASTOCK_HOLDING_URL='http://127.0.0.1:8087'

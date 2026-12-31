@@ -5,6 +5,8 @@ param(
  [Parameter(Mandatory)][string]$GoRoot,
  [Parameter(Mandatory)][string]$WatchExe,
  [PSCredential]$TaskCredential,
+ [switch]$TrackOpening,
+ [switch]$PreMigratedContent,
  [switch]$RestoreOnBoot
 )
 $ErrorActionPreference='Stop'
@@ -52,6 +54,7 @@ $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTi
 foreach ($service in $services) {
  $arg='-NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" -Service {1} -Day {2} -Digest {3} -GoRoot "{4}"' -f $restore,$service,$Day,$digests[$service],$GoRoot
  if($RestoreOnBoot){$arg+=' -RestoreOnBoot'}
+ if($PreMigratedContent -and $service -eq 'content-service'){$arg+=' -PreMigratedContent'}
  if($service -eq 'akshare-service'){$arg+=' -PythonPath "'+$python+'"'}
  $action=New-ScheduledTaskAction -Execute $ps -Argument $arg -WorkingDirectory $GoRoot
  Register-ScheduledTask -TaskName "$prefix-$service" -Action $action -Settings $settings @owner -Description "Yuqing stock watch $Day" -Force|Out-Null
@@ -63,6 +66,7 @@ foreach ($period in @('morning','afternoon')) {
  $trigger=New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Minutes $minutes)
  $arg='-date {0} -period {1} -dir "{2}"' -f $Day,$period,$dest
  if($period -eq 'morning' -and (Get-Date) -ge $start.AddMinutes($minutes)){$arg+=' -review-morning'}
+ elseif($period -eq 'morning' -and $TrackOpening){$arg+=' -reference-python "'+$python+'"'}
  $action=New-ScheduledTaskAction -Execute $binary -Argument $arg -WorkingDirectory $GoRoot
  Register-ScheduledTask -TaskName "$prefix-$period" -Action $action -Trigger $trigger @owner -Settings $settings -Description "Yuqing stock watch $Day" -Force|Out-Null
 }
@@ -73,6 +77,12 @@ if($RestoreOnBoot){
  $arg='-date {0} -period boot -dir "{1}"' -f $Day,$dest
  $action=New-ScheduledTaskAction -Execute $binary -Argument $arg -WorkingDirectory $GoRoot
  $bootSettings=New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 6) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
- Register-ScheduledTask -TaskName "$prefix-boot" -Action $action -Trigger $trigger @owner -Settings $bootSettings -Description "Yuqing stock watch $Day" -Force|Out-Null
+ $triggers=@($trigger)
+ if($TrackOpening){
+  $early=New-ScheduledTaskTrigger -Once -At $dayStart.AddHours(9).AddMinutes(4)
+  $early.EndBoundary=$dayStart.AddHours(9).AddMinutes(10).ToString('s')
+  $triggers+=$early
+ }
+ Register-ScheduledTask -TaskName "$prefix-boot" -Action $action -Trigger $triggers @owner -Settings $bootSettings -Description "Yuqing stock watch $Day" -Force|Out-Null
 }
 Write-Output "Installed $prefix at $dest"
