@@ -64,7 +64,7 @@ func (w *Worker) repairAStockCloses(ctx context.Context, now time.Time) error {
 						Post(base + "/internal/a-stock/backtests/repair-closes")
 					err = postErr
 					if err == nil && !resp.IsSuccess() {
-						err = fmt.Errorf("close repair: %s", resp.Status())
+						err = fmt.Errorf("close repair: %s %s", resp.Status(), strings.TrimSpace(resp.String()))
 					}
 				}
 				if err != nil {

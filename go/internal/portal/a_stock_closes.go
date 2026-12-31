@@ -26,7 +26,8 @@ func (s *Server) handleAStockCloseRepair(w http.ResponseWriter, r *http.Request)
 	s.aStockRobustMu.Lock()
 	defer s.aStockRobustMu.Unlock()
 	snapshot, ok := s.loadAStockRecommendationSnapshotExactWithCache(date, period, false, period == "afternoon", false, fund, nil)
-	if !ok || snapshot.StrategyDate != date || snapshot.Period != period || snapshot.FundFlowFilterEnabled != fund {
+	if !ok || snapshot.StrategyDate != date || snapshot.Period != period || snapshot.FundFlowFilterEnabled != fund ||
+		snapshot.IgnoreRecent || snapshot.TodayMarketFilterEnabled || snapshot.LimitUpFilterEnabled != (period == "afternoon") {
 		http.Error(w, "snapshot unavailable", http.StatusBadGateway)
 		return
 	}
@@ -43,7 +44,7 @@ func (s *Server) handleAStockCloseRepair(w http.ResponseWriter, r *http.Request)
 	}
 	codes := make([]string, 0, len(recs))
 	for _, rec := range recs {
-		codes = append(codes, rec.Code)
+		codes = append(codes, normalizeAStockCode(rec.Code))
 	}
 	// Daily bars only. A live quote without a session date cannot establish
 	// a historical close, especially during the following morning's retry.
@@ -56,8 +57,15 @@ func (s *Server) handleAStockCloseRepair(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if missing := aStockMissingCloseCodes(codes, sessions, bars); len(missing) > 0 {
-		fallback, _ := s.loadDefaultAStockBars(sessions[0], missing)
+		fallback, _ := s.loadEastmoneyAStockBars(sessions[0], missing)
 		bars = mergeAStockMarketBars(bars, fallback)
+	}
+	if missing := aStockMissingCloseCodes(codes, sessions, bars); len(missing) > 0 {
+		// A partial response from the primary source is also a failure for
+		// these codes. Do not discard the valid bars it did return.
+		if fallback, err := s.loadYahooAStockBars(sessions[0], missing); err == nil {
+			bars = mergeAStockMarketBars(bars, fallback)
+		}
 	}
 	if len(bars) == 0 {
 		http.Error(w, "missing daily bars", http.StatusBadGateway)
@@ -66,7 +74,7 @@ func (s *Server) handleAStockCloseRepair(w http.ResponseWriter, r *http.Request)
 	previous := aStockBacktestRowsByCode(rows)
 	var needEntry []aStockRecommendation
 	for _, rec := range recs {
-		if lockedAStockEntry(period, previous[rec.Code]) <= 0 {
+		if lockedAStockEntry(period, previous[normalizeAStockCode(rec.Code)]) <= 0 {
 			needEntry = append(needEntry, rec)
 		}
 	}
@@ -78,7 +86,8 @@ func (s *Server) handleAStockCloseRepair(w http.ResponseWriter, r *http.Request)
 	repaired := make([]aStockBacktestRow, 0, len(recs))
 	missing := 0
 	for _, rec := range recs {
-		row, gaps := repairAStockClosingRow(period, rec, previous[rec.Code], sessions, grouped[rec.Code])
+		code := normalizeAStockCode(rec.Code)
+		row, gaps := repairAStockClosingRow(period, rec, previous[code], sessions, grouped[code])
 		repaired = append(repaired, row)
 		missing += gaps
 	}

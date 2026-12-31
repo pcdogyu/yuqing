@@ -24,6 +24,12 @@ class FakeFrame:
             yield index, row
 
 
+class ClosingCalendarTest(unittest.TestCase):
+    def test_year_boundary(self):
+        days = ["2026-12-31", "2027-01-01", "2027-01-02", "2027-01-03", "2027-01-04"]
+        self.assertEqual(service.normalize_a_stock_trading_dates(days), ["2026-12-31", "2027-01-04"])
+
+
 class SelectAuctionRowTest(unittest.TestCase):
     def test_prefers_0926_history_row_for_0925_snapshot(self):
         frame = FakeFrame(
