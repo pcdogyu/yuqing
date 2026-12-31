@@ -233,7 +233,7 @@ func (w *Worker) runAStockAfternoonOpenRefreshForDate(ctx context.Context, strat
 }
 
 func (w *Worker) runAStockDailyBacktestRefresh(ctx context.Context) error {
-	return w.runAStockDailyBacktestRefreshForDate(ctx, time.Now().In(aStockLocation()).Format("2006-01-02"), 5)
+	return w.runAStockDailyBacktestRefreshForDate(ctx, time.Now().In(aStockLocation()).Format("2006-01-02"), 6)
 }
 
 func (w *Worker) runAStockDailyBacktestRefreshForDate(ctx context.Context, strategyDate string, previousTradingDays int) error {
@@ -2279,7 +2279,7 @@ func (w *Worker) generateAStockRecommendationSnapshot(ctx context.Context, strat
 
 func (w *Worker) refreshAStockRecommendationBacktestSnapshot(ctx context.Context, strategyDate string, period string, skipShadow bool) error {
 	result, err := w.generateAStockRecommendationSnapshotWithModeFundFlowAndShadowResult(ctx, strategyDate, period, "final", "preserve_locked", false, skipShadow)
-	if err == nil && skipShadow && result.LoadMessage != "" {
+	if err == nil && result.LoadMessage != "" {
 		return fmt.Errorf("a-stock refresh failed: %s", result.LoadMessage)
 	}
 	return err

@@ -591,8 +591,8 @@ func TestSchedulerJobsAPIListsAndRunsJob(t *testing.T) {
 	if err := json.Unmarshal(listRR.Body.Bytes(), &listEnvelope); err != nil {
 		t.Fatalf("unmarshal jobs list: %v", err)
 	}
-	if len(listEnvelope.Data) != 49 {
-		t.Fatalf("expected 49 scheduler jobs, got %d", len(listEnvelope.Data))
+	if len(listEnvelope.Data) != 50 {
+		t.Fatalf("expected 50 scheduler jobs, got %d", len(listEnvelope.Data))
 	}
 	var heartbeatJob, hotJob, eastmoneyJob, eastmoneyFullJob, jin10FullJob, wallStreetCNJob, clsJob, sinaJob, cryptoXJob, cryptoTelegramJob, foresightJob, coindeskJob, panewsJob, theBlockJob, aStockMorningNewsCrawlJob, aStockMorningWarmupJob, aStockMorningPreviewJob, aStockMorningJob, aStockAfternoonPreviewJob, aStockMiddayNewsCrawlJob, aStockAfternoonJob, aStockAfternoonOpenRefreshJob, aStockDailyBacktestRefreshJob, aStockEveningJob, aStockExactSnapshotBackfillJob, hotspotSwitchingSnapshotJob, aStockAuctionJob, aStockSectorFundFlowJob, aStockSectorFundFlowIntradayJob, aStockMarginTradingJob, aStockHoldingsJob, stockResearchJob, stockResearchNLPJob, investorRelationsJob Job
 	aStockSectorFundFlowJobCount := 0

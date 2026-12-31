@@ -473,6 +473,16 @@ func (w *Worker) jobDefinitions() []jobDefinition {
 			},
 		}, "AStockDailyBacktestRefresh", "0 5 15 * * ?"),
 		withJobMeta(jobDefinition{
+			Name:        "a-stock-backtest-close-repair",
+			Group:       "a-stock",
+			Description: "A股收盘价复核，按交易日补齐已有快照的 T+0 至 T+5，次日早间再查漏",
+			Interval:    24 * time.Hour,
+			Enabled:     true,
+			Run: func(ctx context.Context) error {
+				return w.repairAStockCloses(ctx, time.Now().In(aStockLocation()))
+			},
+		}, "AStockBacktestCloseRepair", "0 20 7 * * ?; 0 20 16 * * ?; 0 20 20 * * ?"),
+		withJobMeta(jobDefinition{
 			Name:        "a-stock-evening-recommendation",
 			Group:       "a-stock",
 			Description: "A股晚间推荐：18:30 按量比、涨跌幅、价格、换手率、成交额和涨速筛选推荐股票",

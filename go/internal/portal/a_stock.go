@@ -3316,11 +3316,19 @@ func renderAStockBacktestSectionForPath(b *strings.Builder, targetPath string, s
 	renderAStockBacktestSectionForPathWithSearch(b, targetPath, strategyDate, period, ignoreRecent, ignoreLimitUp, ignoreFundFlow, fundFlowExplicit, filterTodayMarket, contexts, "", model.AStockRecommendationHistorySearchResult{}, false)
 }
 
+func writeAStockBacktestPrice(b *strings.Builder, value string) {
+	if !aStockBacktestValueMissing(value) {
+		b.WriteString(`<br><small class="astock-muted">`)
+		b.WriteString(html.EscapeString(value))
+		b.WriteString(`</small>`)
+	}
+}
+
 func renderAStockBacktestSectionForPathWithSearch(b *strings.Builder, targetPath string, strategyDate string, period string, ignoreRecent bool, ignoreLimitUp bool, ignoreFundFlow bool, fundFlowExplicit bool, filterTodayMarket bool, contexts []aStockContext, stockQuery string, stockSearch model.AStockRecommendationHistorySearchResult, stockSearchOK bool) {
 	if strings.TrimSpace(strategyDate) == "" {
 		strategyDate = aStockContextsDisplayDate(contexts)
 	}
-	b.WriteString(`<section><h2>消息回测</h2><p class="astock-muted">上午推荐按上午开盘价计算，下午推荐按下午开盘价计算；晚间推荐按后一个交易日开盘价计算。实时价展示当前价格，T+0 到 T+5 及五日内最高收益按对应推荐窗口的基准价回测。</p>`)
+	b.WriteString(`<section><h2>消息回测</h2><p class="astock-muted">上午推荐按上午开盘价计算，下午推荐按下午开盘价计算；晚间推荐按后一个交易日开盘价计算。T+0 至 T+5 收益下方显示对应价格，盘中价格仅供参考，收盘后按交易日自动补齐。</p>`)
 	renderAStockRecommendationHistoryTabsForPath(b, targetPath, strategyDate, period, ignoreRecent, ignoreLimitUp, ignoreFundFlow, fundFlowExplicit, filterTodayMarket)
 	renderAStockRecommendationHistoryActionsForPathWithSearch(b, targetPath, strategyDate, period, ignoreRecent, ignoreLimitUp, ignoreFundFlow, fundFlowExplicit, filterTodayMarket, stockQuery)
 	renderAStockRecommendationHistorySearchResults(b, targetPath, strategyDate, period, ignoreRecent, ignoreLimitUp, ignoreFundFlow, fundFlowExplicit, filterTodayMarket, stockQuery, stockSearch, stockSearchOK)
@@ -3352,7 +3360,9 @@ func renderAStockBacktestSectionForPathWithSearch(b *strings.Builder, targetPath
 		b.WriteString(html.EscapeString(row.T0ReturnClass))
 		b.WriteString(`">`)
 		b.WriteString(html.EscapeString(row.T0Return))
-		b.WriteString(`</span></td>`)
+		b.WriteString(`</span>`)
+		writeAStockBacktestPrice(b, row.T0Close)
+		b.WriteString(`</td>`)
 		for i := 0; i < 5; i++ {
 			cell := aStockBacktestCell{Close: "--", Return: "--", ReturnClass: "astock-flat"}
 			if i < len(row.Days) {
@@ -3362,7 +3372,9 @@ func renderAStockBacktestSectionForPathWithSearch(b *strings.Builder, targetPath
 			b.WriteString(html.EscapeString(cell.ReturnClass))
 			b.WriteString(`">`)
 			b.WriteString(html.EscapeString(cell.Return))
-			b.WriteString(`</span></td>`)
+			b.WriteString(`</span>`)
+			writeAStockBacktestPrice(b, cell.Close)
+			b.WriteString(`</td>`)
 		}
 		b.WriteString(`<td><span class="`)
 		b.WriteString(html.EscapeString(row.BestReturnClass))
@@ -13279,13 +13291,25 @@ func buildAStockBacktestRows(strategyDate string, period string, recommendations
 		row.T0ReturnClass = aStockPctClass(t0Return)
 		bestSet := false
 		bestReturn := 0.0
-		filled := 0
-		for day := 1; day <= 5; day++ {
-			barIdx := entryIdx + day
-			if barIdx >= len(bars) {
+		day := 0
+		lastDate := entry.Date
+		for _, bar := range bars[entryIdx+1:] {
+			if bar.Date <= lastDate {
+				continue
+			}
+			// Count any intervening trading sessions with no bar (e.g. a
+			// suspension). Never shift a later close into an earlier slot.
+			for next := localAStockAdjacentTradingDay(lastDate, 1); next != "" && next < bar.Date && day < 5; next = localAStockAdjacentTradingDay(next, 1) {
+				day++
+			}
+			day++
+			if day > 5 {
 				break
 			}
-			bar := bars[barIdx]
+			lastDate = bar.Date
+			if bar.Close <= 0 {
+				continue
+			}
 			ret := (bar.Close/entryPrice - 1) * 100
 			row.Days[day-1] = aStockBacktestCell{
 				Close:          formatAStockPrice(bar.Close),
@@ -13299,16 +13323,8 @@ func buildAStockBacktestRows(strategyDate string, period string, recommendations
 				bestSet = true
 				bestReturn = ret
 			}
-			filled++
 		}
-		switch {
-		case filled == 0:
-			row.Status = "等待T+1行情"
-		case filled < 5:
-			row.Status = fmt.Sprintf("已回测T+%d", filled)
-		default:
-			row.Status = "已回测"
-		}
+		row.Status = formatAStockBacktestStatusFromFilledDays(row.Days)
 		if bestSet {
 			row.BestReturn = formatAStockPct(bestReturn)
 			row.BestReturnClass = aStockPctClass(bestReturn)

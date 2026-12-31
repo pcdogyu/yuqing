@@ -77,6 +77,8 @@ Invoke-WebRequest -Method Post "http://127.0.0.1:8083/api/v1/admin/tasks/crawl?s
 
 ## A 股推荐调度
 
+消息回测在北京时间 15:05 刷新。任务 `a-stock-backtest-close-repair` 在 16:20、20:20 和次日 07:20 按交易日历复核已收盘的日线，覆盖最近八个入场交易日，包含晚间推荐次日入场及两天的延迟补录期。仅更新已有推荐的回测数据，分别处理资金过滤开关。缺失行情时保留已存值、记录任务失败，其余窗口继续处理。收盘复核的时间可用 `YUQING_SCHEDULER_A_STOCK_BACKTEST_CLOSE_REPAIR_CRON` 覆盖。
+
 A 股策略工作台 `/a-stock` 默认按 `Asia/Shanghai` 增加 A 股新闻和推荐任务：`a-stock-morning-news-crawl` 每日 `09:05` 预抓上午 `08:00-09:26:59` 财经新闻；上午 `a-stock-morning-recommendation-preview` 每日 `09:27` 生成盘前快照并触发弹窗、`a-stock-morning-recommendation` 每日 `09:32` 做开盘后补全；下午 `a-stock-afternoon-recommendation-preview` 每日 `12:57` 生成盘前快照并触发弹窗、`a-stock-afternoon-recommendation` 每日 `13:02` 做开盘后补全。盘前生成使用 `phase=preopen`：上午窗口 `08:00-09:26:59` 标记生成点 `09:27`，下午窗口 `09:30-12:56:59` 标记生成点 `12:57`；补全使用默认 `phase=final`：上午按 `08:00-09:24` 与 `08:00-09:30` 两个快照合并去重，下午按 `09:30-13:00` 单窗口生成，并过滤当天上午已推荐股票。A 股新闻和推荐任务会触发 `flash`、`headline`、`jin10_full`、`eastmoney_kuaixun`、`wallstreetcn_a_stock`、`cls_telegraph`、`sina_finance_7x24` 新闻源，可用对应 `YUQING_SCHEDULER_<JOB_NAME>_CRON` 覆盖执行时间。
 
 集合竞价页面 `/a-stock/auction` 展示全市场 A 股集合竞价金额。`run.bat` 默认构建并启动仓库内 AKShare 适配服务 `bin\akshare-service.exe`，地址为 `http://127.0.0.1:8087`，并自动设置 `YUQING_ASTOCK_AUCTION_URL` 和 `YUQING_ASTOCK_HOLDING_URL`。`a-stock-auction-crawl` 会在每日 `09:20:00`、`09:25:00`、`09:29:59` 抓取 `/api/a-stock/auction?date=YYYY-MM-DD` 并通过 content-service 分别写入 `0920`、`0925`、`0929` 快照；生产建议使用 PostgreSQL 配置。可用 `YUQING_SCHEDULER_A_STOCK_AUCTION_CRAWL_CRON` 覆盖执行时间。若最终快照定时任务漏抓，门户“获取最新交易日集合竞价金额”会调用 scheduler 的 latest 接口，不带日期请求 AKShare 适配服务并按 `0929` 快照写库；更早历史交易日仍依赖过去抓取形成的本地缓存或业务库记录。
